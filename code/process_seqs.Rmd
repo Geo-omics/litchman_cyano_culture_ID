@@ -1,0 +1,466 @@
+---
+title: "R Notebook"
+output: html_notebook
+---
+
+```{r setup, include=FALSE}
+knitr::opts_knit$set(root.dir = here::here("")) # sets working directory to project root dir
+library(tidyverse)
+library(dada2)
+library(ggtree)
+library(patchwork)
+
+```
+
+# Analyze miseq results from putative Doli cultures
+
+## Find & organize fastas
+```{r}
+all_fastqs <- system("ls data/raw_data/fastqs/*/*.fastq.gz", intern = TRUE) %>% 
+  data.frame(path = .) %>% 
+  bind_cols(.,unglue::unglue_data(.$path, "data/raw_data/fastqs/{folder}/{sample}_L001_{dir}_001.fastq.gz")) %>% 
+  mutate(dir = if_else(dir == "R1", "fwd", "rev"),
+         sample_name = str_remove(sample, "_S[0-9]*$"),
+         sample_num = str_remove_all(sample, ".*_S")) %>% 
+  type_convert() %>% 
+  arrange(sample_num)
+
+doli_fastqs <- all_fastqs %>% 
+  filter(sample_num <= 95)
+
+doli_fastqs_wide <- doli_fastqs %>% 
+  pivot_wider(names_from = dir, values_from = path) %>% 
+  mutate(fwd_filt = str_glue("data/qcd_reads/{sample_name}_fwd.fastq.gz"),
+         rev_filt = str_glue("data/qcd_reads/{sample_name}_rev.fastq.gz"))
+
+doli_fastqs_wide <- read_tsv("data/doli_fastqs_wide.tsv")
+  
+```
+## DADA2 seqeunce processing
+### QC
+
+Plot the read quality
+```{r}
+plotQualityProfile(doli_fastqs_wide$fwd[1:2])
+
+plotQualityProfile(doli_fastqs_wide$rev[1:2])
+```
+Filter and trim reads
+```{r}
+filtFs <- doli_fastqs_wide$fwd_filt %>% `names<-`(doli_fastqs_wide$sample_name)
+filtRs <- doli_fastqs_wide$rev_filt %>% `names<-`(doli_fastqs_wide$sample_name)
+
+out <- filterAndTrim(doli_fastqs_wide$fwd, filtFs, doli_fastqs_wide$rev, filtRs, truncLen=c(240,190),
+              maxN=0, maxEE=c(2,2), truncQ=2, rm.phix=TRUE,
+              compress=TRUE, multithread=TRUE)
+```
+
+### Error correction
+Learn the errror rates
+```{r}
+errF <- learnErrors(filtFs, multithread=TRUE)
+errR <- learnErrors(filtRs, multithread=TRUE)
+
+plotErrors(errF, nominalQ=TRUE)
+```
+Error correct the reads
+```{r}
+dadaFs <- dada(filtFs, err=errF, multithread=TRUE)
+dadaRs <- dada(filtRs, err=errR, multithread=TRUE)
+```
+
+Merged paired ends
+```{r}
+mergers <- mergePairs(dadaFs, filtFs, dadaRs, filtRs, verbose=TRUE)
+```
+
+```{r}
+seqtab <- makeSequenceTable(mergers)
+dim(seqtab)
+```
+
+```{r}
+# Inspect distribution of sequence lengths
+table(nchar(getSequences(seqtab)))
+```
+
+Remove chimeric sequences
+```{r}
+seqtab.nochim <- removeBimeraDenovo(seqtab, method="consensus", multithread=TRUE, verbose=TRUE) %>% 
+  write_rds("data/ASVs/seqtab.nochim.rds")
+
+dim(seqtab.nochim)
+```
+
+```{r}
+sum(seqtab.nochim)/sum(seqtab)
+```
+
+### Taxonomy assignment
+Assign taxonomy to ASV sequences
+```{r}
+taxa <- assignTaxonomy(seqtab.nochim, 
+                       "/geomicro/home/diazn/culture_checks/data/references/silva_nr99_v138.1_train_set.fa.gz", # SILVA referene database
+                       multithread=TRUE) %>% 
+  write_rds("data/ASVs/taxa.rds")
+
+tax_df <- taxa %>% 
+  as.data.frame() %>% 
+  rownames_to_column("ASV")
+```
+Assign taxonomy to ASV sequences using GTDB reference database
+```{r}
+taxa_GTDB <- assignTaxonomy(seqtab.nochim, 
+                       "data/reference/GTDB_bac120_arc53_ssu_r207_fullTaxo.fa.gz", # SILVA referene database
+                       multithread=TRUE,tryRC = TRUE) %>% 
+  write_rds("data/ASVs/taxa_GTDB.rds")
+
+tax_GTDB_species <- assignSpecies(seqtab.nochim, "data/reference/GTDB_bac120_arc53_ssu_r207_Species.fa.gz", allowMultiple=TRUE,tryRC = TRUE) %>% 
+  data.frame() %>% 
+  rownames_to_column("ASV") %>% 
+  write_rds("data/ASVs/taxa_GTDB_species.rds")
+
+
+tax_df_GTDB <- taxa_GTDB %>% 
+  as.data.frame() %>% 
+  rownames_to_column("ASV")
+
+# If you want to use the exact sequence match species IDs
+# tax_df_GTDB <- tax_df_GTDB %>% 
+#   select(-c(Genus, Species)) %>% 
+#   left_join(tax_GTDB_species)
+
+```
+
+### Build table and output rep. seqs.
+Organize ASV abundance table and create lineage string that will be used later for metacoder plotting
+```{r}
+asv_table <- seqtab.nochim %>% 
+  t() %>% 
+  as.data.frame() %>% 
+  rownames_to_column("ASV") %>% 
+  left_join(tax_df_GTDB) %>% 
+  mutate(lineage = str_glue("k__{Kingdom};p__{Phylum};c__{Class};o__{Order};f__{Family};g__{Genus}"),
+         lineage = str_remove_all(lineage,";[a-z]__NA")) %>% 
+  relocate(ASV,lineage, any_of(colnames(tax_df_GTDB))) %>% 
+  write_tsv("data/asv_table.tsv")
+```
+
+Write out ASV fasta
+```{r}
+asv_fasta <- Biostrings::DNAStringSet(asv_table$ASV) %>% `names<-`(openssl::md5(asv_table$ASV)) %>% 
+  Biostrings::writeXStringSet("data/ASVs/asvs.fasta")
+```
+
+## Analysis beyond DADA2
+
+### Align ASVs and make tree
+```{bash}
+mafft --auto --adjustdirectionaccurately --maxiterate 10 --thread 4  data/ASVs/asvs.fasta > data/ASVs/asvs.afa
+
+iqtree -s data/ASVs/asvs.afa -ntmax 8 -T 8 -redo
+```
+
+### Cluster the sequences
+```{r}
+asv_fasta <- Biostrings::readDNAStringSet("data/ASVs/asvs.fasta")
+
+# Cluster sequences
+asv_clust <- DECIPHER::IdClusters(asv_fasta, 0.03) %>% 
+  rownames_to_column("asv")
+
+# Calculate the number of sequences in each cluster
+cluster_size <- asv_clust %>% 
+  group_by(cluster) %>% 
+  mutate(cluster_size = n())
+
+# Find cluster representatives for clusters with more than 1 member, and combine wiht single member clusters
+clust_reps <- DECIPHER::DistanceMatrix(asv_fasta) %>% 
+  as.data.frame() %>% 
+  rownames_to_column("asv1") %>% 
+  pivot_longer(-asv1, names_to = "asv2", values_to = "dist") %>% 
+  filter(asv1 != asv2) %>% 
+  left_join(asv_clust_decipher %>% rename(asv1 = "asv", clust1 = "cluster")) %>% 
+  left_join(asv_clust_decipher %>% rename(asv2 = "asv", clust2 = "cluster")) %>% 
+  filter(clust1 == clust2) %>% 
+  group_by(asv1, clust1) %>% 
+  summarise(mean_dist = mean(dist)) %>% 
+  group_by(clust1) %>% 
+  slice_min(mean_dist, n =1, with_ties = FALSE) %>% 
+  select(cluster = "clust1", asv = "asv1") %>% 
+  bind_rows(cluster_size %>% filter(cluster_size == 1) %>% select(-cluster_size)) %>% 
+  rename(rep_asv = "asv")
+
+```
+
+
+### Make plots
+Plot ASV abundance
+```{r}
+# Read in culture metadata from Carol
+culture_metadata <- readxl::read_xlsx("data/Cultures list.xlsx") %>% 
+  mutate(culture = str_glue("ds-{`Culture #`}"))
+
+# Read in tree
+tree <- read.tree("data/ASVs/asvs.afa.treefile")
+
+# Format data for plotting
+plot_table <- asv_table %>% 
+  mutate(asv_hash = openssl::md5(asv_table$ASV)) %>% # give ASVs a shorter name using md5 hash (same as qiime2)
+  relocate(asv_hash) %>% 
+  mutate(across(all_of(doli_fastqs_wide$sample_name), ~(.x / sum(.x)) * 100)) %>% # convert to percent abundance 
+  rowwise() %>% 
+  mutate(total_abund = sum(c_across(all_of(doli_fastqs_wide$sample_name)))) # figure out which ASVs are the most abundant overall, useful for filtering / plotting
+
+# Use the clusters instead
+# plot_table <- plot_table %>% 
+#   mutate(asv_hash = as.character(asv_hash)) %>% 
+#   left_join(asv_clust %>% dplyr::rename(asv_hash = "asv")) %>% 
+#   group_by(cluster) %>% 
+#   summarise(across(all_of(doli_fastqs_wide$sample_name), ~ sum(.x))) %>% 
+#   inner_join(clust_reps %>% rename(asv_hash = "rep_asv")) %>% 
+#   inner_join(plot_table %>% select(-all_of(doli_fastqs_wide$sample_name)) %>% mutate(asv_hash = as.character(asv_hash))) %>% 
+#   relocate(asv_hash)
+
+# Filter out cyano ASVs for heatmap
+cyano_plot <- plot_table %>% 
+  filter(Phylum == "Cyanobacteria",
+         total_abund > 1)
+
+# Prune the tree to just the cyano ASVs
+cyano_tree <- tree %>% ape::keep.tip(cyano_plot$asv_hash)
+
+# Define the node for plotting doli clade on the tree
+d <- data.frame(node=c(31), Clade=c("Dolichospermum"))
+
+# Plot the cyano tree
+cyano_ggtree <- ggtree(cyano_tree,aes(color = Species)) %<+% plot_table +
+   #geom_hilight(data=d, aes(node=node, fill=Clade), #highlight dolis
+  #                          type = "roundrect") +
+  geom_tippoint() #+
+#  scale_fill_manual(values = "#497487") 
+  #geom_nodelab(aes(label = node))
+  
+# Get tip order for matching the heatmap
+cyano_tree_order <- cyano_tree %>% 
+  fortify() %>% 
+  filter(isTip == TRUE) %>% 
+  arrange(y)
+
+# Cluster the cultures to get an order for the x-axis of the heatmap, grouping similar cultures
+cyano_culture_hclust <- cyano_plot %>% 
+  column_to_rownames("asv_hash") %>% 
+  select(all_of(doli_fastqs_wide$sample_name)) %>% 
+  t() %>% 
+  as.data.frame() %>% 
+  filter(rowSums(.) > 0) %>%
+  vegan::vegdist(method = "bray") %>% 
+  hclust(method = "average") %>% 
+  fortify() %>% 
+  filter(isTip == TRUE) %>% 
+  arrange(y) %>% 
+  mutate(culture = label) %>% 
+  filter(culture != "blank") %>% 
+  left_join(culture_metadata %>% mutate(culture = str_remove(culture, " "))) %>% 
+  filter(!is.na(Name))
+
+cyano_plot_long <- cyano_plot %>% 
+  pivot_longer(any_of(doli_fastqs_wide$sample_name), values_to = "abund", names_to = "culture") %>% 
+  left_join(culture_metadata %>% mutate(culture = str_remove(culture, " "))) %>% 
+  ungroup() %>% 
+  filter(!is.na(Name), 
+         culture != "blank",
+         Name %in% cyano_culture_hclust$Name) 
+
+asv_heatmap <- cyano_plot_long %>% 
+  #filter(abund > 0) %>% 
+  mutate(abund = if_else(abund ==0, NA, abund)) %>% # just for setting empty cells to white with na.value for scale_fill_viridis
+    ggplot(aes(factor(Name,cyano_culture_hclust$Name, ordered = TRUE),factor(asv_hash, cyano_tree_order$label, ordered = TRUE), fill = abund)) +
+  geom_tile(color = "grey40") +
+  theme_bw() +
+  labs(x = NULL, y = NULL) +
+  scale_x_discrete(guide =  guide_axis(angle = -35)) +
+  scale_y_discrete(position = "right") +
+  scale_fill_viridis_c(na.value = "white") +
+  theme(axis.line = element_blank(),
+      axis.text.y = element_text(size = 4))
+
+lake_bar <- cyano_plot_long %>% 
+    ggplot(aes(factor(Name,cyano_culture_hclust$Name, ordered = TRUE),1, fill = Lake)) +
+  geom_tile() +
+  labs(x = NULL, y = NULL) +
+  scale_x_discrete(guide =  guide_axis(angle = -35)) +
+  theme_bw() +
+  theme(axis.text.x = element_blank(),
+        axis.ticks.x = element_blank(),
+        axis.ticks.y = element_blank(),
+        axis.text.y = element_blank()) 
+
+layout <- "
+#BBBBB
+ACCCCC
+ACCCCC
+ACCCCC
+ACCCCC
+ACCCCC
+ACCCCC
+ACCCCC
+ACCCCC
+ACCCCC
+ACCCCC
+ACCCCC
+ACCCCC
+"
+
+cyano_ggtree + lake_bar + asv_heatmap + patchwork::plot_layout(guides = "collect",design = layout)
+ggsave("results/asv_tree_w_heatmap.pdf",width = 9, height = 3, scale = 3)
+```
+
+```{r}
+cyano_plot_long <- cyano_plot %>% 
+  pivot_longer(any_of(doli_fastqs_wide$sample_name), values_to = "abund", names_to = "culture") %>% 
+  left_join(culture_metadata) %>% 
+  filter(!is.na(Name), 
+         culture != "blank")
+
+asv_heatmap <- cyano_plot_long %>% 
+  #filter(abund > 0) %>% 
+  mutate(abund = if_else(abund ==0, NA, abund)) %>% 
+    ggplot(aes(factor(Name, culture_metadata$Name, ordered = TRUE),factor(asv_hash, cyano_tree_order$label, ordered = TRUE), fill = abund)) +
+  geom_tile(color = "grey40") +
+  theme_bw() +
+  labs(x = NULL, y = NULL) +
+  scale_x_discrete(guide =  guide_axis(angle = -35)) +
+  scale_y_discrete(position = "right") +
+  scale_fill_viridis_c(na.value = "white") +
+  theme(axis.line = element_blank(),
+        axis.text.y = element_text(size = 4))
+
+lake_order <- asv_heatmap$data
+
+lake_bar <- cyano_plot_long %>% 
+  filter(abund > 0) %>% 
+    ggplot(aes(factor(Name, culture_metadata$Name, ordered = TRUE),1, fill = Lake)) +
+  geom_tile(color = "black") +
+  labs(x = NULL, y = NULL) +
+  scale_x_discrete(guide =  guide_axis(angle = -35)) +
+  theme_bw() +
+  theme(axis.text.x = element_blank(),
+        axis.ticks.x = element_blank(),
+        axis.ticks.y = element_blank(),
+        axis.text.y = element_blank()) 
+
+layout <- "
+#BBBBB
+ACCCCC
+ACCCCC
+ACCCCC
+ACCCCC
+ACCCCC
+ACCCCC
+ACCCCC
+ACCCCC
+ACCCCC
+ACCCCC
+ACCCCC
+ACCCCC
+"
+
+cyano_ggtree + lake_bar + asv_heatmap + patchwork::plot_layout(guides = "collect",design = layout)
+ggsave("results/asv_tree_w_heatmap_by_culture_num.pdf",width = 9, height = 3, scale = 3)
+```
+
+
+
+
+```{r}
+cyano_table <- asv_table %>% 
+  mutate(across(all_of(doli_fastqs_wide$sample_name), ~(.x / sum(.x)) * 100)) %>% 
+  filter(Phylum == "Cyanobacteria") %>% 
+  rowwise() %>% 
+  mutate(total_abund = sum(c_across(all_of(doli_fastqs_wide$sample_name)))) %>% 
+  relocate(total_abund) %>% 
+  filter(total_abund > 1) %>% 
+  group_by(lineage) %>% 
+  summarise(across(all_of(doli_fastqs_wide$sample_name), ~sum(.x))) %>% 
+  pivot_longer(all_of(doli_fastqs_wide$sample_name), names_to = "sample_name", values_to = "percent_abund")
+  
+doli_order <- doli_fastqs_wide %>% 
+  mutate(doli_order = str_remove(sample_name,"ds-") %>% as.numeric(),
+         doli_order = case_when(sample_name == "ds-67B" ~ 67,.default = doli_order
+         )) %>% 
+  arrange(doli_order)
+
+cyano_order <- cyano_table %>% 
+  filter(percent_abund > 1,
+         !str_detect(lineage,"o__Caenarcaniphilales")) %>% 
+  mutate(lineage = str_remove(lineage, ".*;f__")) %>% 
+  group_by(lineage) %>% 
+  summarise(abund = sum(percent_abund)) %>% 
+  arrange(desc(abund))
+
+cyano_table %>% 
+  filter(percent_abund > 1,
+         !str_detect(lineage,"o__Caenarcaniphilales")) %>% 
+  mutate(lineage = str_remove(lineage, ".*;f__")) %>% 
+  ggplot(aes(factor(lineage,cyano_order$lineage,ordered = TRUE), fct_rev(factor(sample_name,doli_order$sample_name,ordered = TRUE)), fill = percent_abund)) +
+    geom_tile() +
+  scale_x_discrete(guide = guide_axis(angle = -35)) +
+  scale_fill_viridis_c() +
+  theme_bw() + 
+  labs(x = NULL, y = NULL, fill = "% abundance")
+
+ggsave("results/heatmap.pdf",width = 2, height = 5, scale = 3)
+```
+
+
+
+```{r}
+library(metacoder)
+sample_id <- "ds-1"
+
+plot_sample <- function(sample_id){
+  
+  
+  table <- asv_table %>% 
+    select(strain = sample_id, lineage) 
+  
+  #Make the MetaCodeR obj
+  obj <- parse_tax_data(table, class_cols = "lineage", class_sep = ";",
+                        class_key = c(tax_rank = "info", tax_name = "taxon_name"),
+                        class_regex = "^(.+)__(.*)$")
+  #removing low abundance OTUs
+  #obj$data$tax_data <- zero_low_counts(obj, "tax_data", min_count = 100)
+  no_reads <- obj$data$tax_data$strain == 0
+  sum(no_reads)
+  #filtering otus with no reads
+  obj <- filter_obs(obj, "tax_data", ! no_reads, drop_taxa = TRUE)
+  #summing per-taxon counts
+  obj$data$rel_abd <- calc_obs_props(obj, "tax_data", other_cols = T)
+  obj$data$tax_abund <- calc_taxon_abund(obj, "rel_abd")
+
+  colnames(obj$data$tax_abund) <- c("taxon_id", "strain_abund")
+  
+  #Make the heat tree
+  obj %>%
+  filter_taxa(strain_abund > 0.001,reassign_obs = TRUE) %>% #filter to only plot taxa w/ rel.abund > 0.001
+  heat_tree(node_label = taxon_names,
+            node_size = strain_abund,
+            node_size_range = c(0.002,0.05),
+            node_label_size_range = c(.015,.025),
+            node_size_axis_label = "OTU count",
+            initial_layout = "reingold-tilford", layout = "davidson-harel",
+            overlap_avoidance = 10,
+            node_label_max = 60 ,
+            node_color = strain_abund,
+            node_color_range = c("gray80","gray80","gray80"),
+            node_color_axis_label = "Relative abundance") +
+    labs(title = sample_id)
+    ggsave(glue::glue("results/community_summaries/{sample_id}.pdf"), width = 12, height = 12, dpi = 600) 
+}
+
+walk(doli_fastqs_wide$sample_name,plot_sample)
+```
+
+
+

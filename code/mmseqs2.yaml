@@ -1,0 +1,8 @@
+name: bioinformatics
+channels:
+  - conda-forge
+  - bioconda
+  - defaults
+dependencies:
+  - mmseqs2=16.747c6
+  - seqtk=r82
