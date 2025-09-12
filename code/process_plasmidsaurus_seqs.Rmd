@@ -137,12 +137,26 @@ abund_genus <- gtdb_mapping_res %>%
   summarise(percent_abund = sum(percent_abund), # and then add up per genus abundances
             mapped = sum(mapped)) %>% # how many reads mapped in the sample?
   unglue::unglue_unnest(sample, "{run=[A-Z,0-9]*}_{samp_num=[0-9]*}_{samp_prefix=(rerun_)?[0-9]*[A-Z,a-z]+-?}{culture_num=\\d+[A-Z,a-z]*_?[0-9]*}",remove = FALSE) %>% # Parse sample names into other separate columns
-  mutate(culture_num = str_remove(culture_num, "_[0-9]+|[a-z,A-Z]"),
-         samp_w_num = str_glue("{culture_num}: {samp_prefix}{culture_num}"),
+  mutate(culture_num = str_remove(culture_num, "_[0-9]+|[a-z,A-Z]"),  # get culture number
+         samp_w_num = str_glue("{culture_num}: {samp_prefix}{culture_num}"), # build sample name and number
          #samp_num = as.numeric(samp_num),
          culture_num = as.numeric(culture_num),
          #samp_w_num = fct_reorder(samp_w_num, samp_num),
   )
+
+# Make sure samples where no cyanos were observed are still shown on plots
+no_cyano_genus <- abund_genus %>% 
+  ungroup() %>% 
+  select(sample,run,samp_num,samp_prefix,samp_w_num) %>% 
+  distinct() %>% 
+  anti_join(abund_genus %>% ungroup() %>% 
+  filter(phylum == "Cyanobacteria",
+         mapped > 0) %>% 
+    select(samp_w_num)) %>% 
+  mutate(phylum = "Cyanobacteria",
+         genus = "no_cyanos",
+         percent_abund = 1)
+  
 
 # Which cyanos are the most abundant ?
 cyano_genus_abund <- abund_genus %>% 
@@ -150,7 +164,11 @@ cyano_genus_abund <- abund_genus %>%
   group_by(kingdom, phylum, class, order, family, genus) %>% 
   summarise(mean = mean(percent_abund),
             n_samples = sum(percent_abund > 0)) %>% 
-  arrange(desc(mean))
+  arrange(desc(mean)) %>% 
+  bind_rows(tibble(genus = "no_cyanos", # again make sure samples with no cyanos are acconuted for
+                   phylum = "Cyanobacteria",
+                   mean = 1,
+                   n_samples = 1))
 ```
 
 ##### Plot cyano genus abundance
@@ -163,6 +181,7 @@ abund_genus %>%
   mutate(rank = row_number()) %>%
   #filter(rank == 1) %>% # if only want to visualize the most abundant cyano in each sample
   left_join(cyano_genus_abund %>% select(genus, mean, n_samples)) %>% 
+  bind_rows(no_cyano_genus) %>%  # again make sure samples with no cyanos are acconuted for
   ggplot(aes(reorder(genus,-n_samples), # order genus by the number of samples it is observed in
              samp_w_num , 
              fill = percent_abund)) +
@@ -179,41 +198,57 @@ ggsave("results/plasmidsaurus/cyano_genus_abundance_by_run.pdf",width = 6, heigh
 Heirarchical clustering of samples and genus for the plot
 
 ```{r}
+# Make a table of sample x genus for distance calcs and heirarchical clustering
 cyano_genus_matrix <- abund_genus %>% 
   ungroup() %>% 
   filter(phylum == "Cyanobacteria",
          mapped > 1) %>% 
+  bind_rows(no_cyano_genus) %>% 
   select(genus,sample,percent_abund) %>% 
   pivot_wider(names_from = genus, values_from = percent_abund,values_fill = 0) %>% 
   column_to_rownames("sample")
 
+# per sample, determine which cyano is the most abundant
 most_abund_cyano_genus_per_sample <- abund_genus %>% 
   filter(phylum == "Cyanobacteria",
          mapped > 1) %>% 
   group_by(sample) %>% 
   slice_max(n = 1,order_by = percent_abund) %>% 
-  select(sample, most_abund_cyano_genus = "genus")
+  select(sample, most_abund_cyano_genus = "genus") %>% 
+  bind_rows(no_cyano_genus %>% select(sample, most_abund_cyano_genus = "genus"))
+  
+# how many samples is each genus the most abundant in?
+genus_obs_count <- most_abund_cyano_genus_per_sample %>% 
+  rename(genus = "most_abund_cyano_genus") %>% 
+  group_by(genus) %>% 
+  summarise(n_sample_obs = n()) %>% 
+  arrange(desc(n_sample_obs))
 
+# cluster samples by species patterns
 sample_hclust <- cyano_genus_matrix %>% 
-  vegan::vegdist() %>% 
+  vegan::vegdist() %>% # bray distances by default
   hclust(method = "average")
 
+# get sample order from hclust
 sample_hclust_order <- sample_hclust$labels[sample_hclust$order]
 
+# Get taxa clusters by patterns in samples
 taxa_hclust <- cyano_genus_matrix %>% 
   t() %>% # swap axes
   vegan::vegdist() %>% 
   hclust(method = "average")
 
+# get taxa order from hclust
 taxa_hclust_order <- taxa_hclust$labels[taxa_hclust$order]
 
 # Create the sample to label mapping
 sample_labels <- abund_genus %>% 
   ungroup() %>% 
-  filter(phylum == "Cyanobacteria", mapped > 1) %>%
+  #filter(phylum == "Cyanobacteria", mapped > 1) %>%
   distinct(sample, samp_w_num) %>%
   deframe()
 
+# plot cyano genus abundance 
 abund_genus %>% 
   filter(phylum == "Cyanobacteria",
          mapped > 1) %>% 
@@ -221,7 +256,9 @@ abund_genus %>%
   arrange(desc(percent_abund)) %>% 
   mutate(rank = row_number()) %>%
   left_join(cyano_genus_abund %>% select(genus, mean, n_samples)) %>% 
+  bind_rows(no_cyano_genus) %>% 
   left_join(most_abund_cyano_genus_per_sample) %>% 
+  left_join(genus_obs_count) %>% 
   #filter(rank == 1) %>% # if only want to visualize the most abundant cyano in each sample
   ggplot(aes(#x = factor(genus,levels = taxa_hclust_order,ordered = TRUE), # order genus by hclust
              x = reorder(genus, -n_samples),
@@ -234,11 +271,11 @@ abund_genus %>%
   scale_y_discrete(labels = sample_labels) + # show the samp_w_num instead of sample (which has run info, etc and can't be easily tied to the culture)
   labs(x = "Genus", y = "Sample number: sample name", fill = "% abundace",
        caption = str_glue("There are {abund_genus$samp_w_num %>% unique() %>% length()} samples in this figure")) +
-  facet_grid(most_abund_cyano_genus~.,scales = "free",space = "free")
+  facet_grid(factor(most_abund_cyano_genus,levels = genus_obs_count$genus,ordered = TRUE)~.,scales = "free",space = "free")
 
 ggsave("results/plasmidsaurus/cyano_genus_abundance_clustered.pdf",width = 6, height = 16, scale = 2)
 
-
+# Break apart by primary genus more aggresively
 abund_genus %>% 
   filter(phylum == "Cyanobacteria",
          mapped > 1) %>% 
@@ -246,20 +283,22 @@ abund_genus %>%
   arrange(desc(percent_abund)) %>% 
   mutate(rank = row_number()) %>%
   left_join(cyano_genus_abund %>% select(genus, mean, n_samples)) %>% 
+  bind_rows(no_cyano_genus) %>% 
   left_join(most_abund_cyano_genus_per_sample) %>% 
+  left_join(genus_obs_count) %>% 
   #filter(rank == 1) %>% # if only want to visualize the most abundant cyano in each sample
   ggplot(aes(#x = factor(genus,levels = taxa_hclust_order,ordered = TRUE), # order genus by hclust
              x = reorder(genus, -n_samples),
              y = factor(sample,levels = sample_hclust_order, ordered = TRUE), # order samples by hclust
              fill = percent_abund)) +
-  geom_tile() +
+  geom_tile(color = "grey80") +
   theme_bw() +
   scale_fill_viridis_c(transform = "log10",labels = scales::label_comma()) +
   scale_x_discrete(guide = guide_axis(angle = -35)) +
   scale_y_discrete(labels = sample_labels) + # show the samp_w_num instead of sample (which has run info, etc and can't be easily tied to the culture)
   labs(x = "Genus", y = "Sample number: sample name", fill = "% abundace",
        caption = str_glue("There are {abund_genus$samp_w_num %>% unique() %>% length()} samples in this figure")) +
-  facet_wrap(most_abund_cyano_genus~.,scales = "free")
+  facet_wrap(factor(most_abund_cyano_genus,levels = genus_obs_count$genus,ordered = TRUE)~.,scales = "free")
 
 ggsave("results/plasmidsaurus/cyano_genus_abundance_clustered_separated.pdf",width = 6, height = 16, scale = 2)
 ```
@@ -290,6 +329,20 @@ cyano_species_abund <- abund_species %>%
   summarise(mean = mean(percent_abund)) %>% 
   arrange(desc(mean))
 
+# Make sure samples where no cyanos were observed are still shown on plots
+no_cyano_species <- abund_species %>% 
+  ungroup() %>% 
+  select(sample,run,samp_num,samp_prefix,samp_w_num) %>% 
+  distinct() %>% 
+  anti_join(abund_species %>% ungroup() %>% 
+  filter(phylum == "Cyanobacteria",
+         mapped > 0) %>% 
+    select(samp_w_num)) %>% 
+  mutate(phylum = "Cyanobacteria",
+         genus = "no_cyanos",
+         species = "no_cyanos",
+         percent_abund = 1)
+
 most_abund_cyano_per_sample <- abund_species %>% 
   filter(phylum == "Cyanobacteria",
          mapped > 0) %>% 
@@ -298,12 +351,14 @@ most_abund_cyano_per_sample <- abund_species %>%
   mutate(rank = row_number()) %>%
   filter(rank == 1) %>%
   write_tsv("results/most_abund_cyano_per_sample.tsv") %>% 
+  bind_rows(no_cyano_genus) %>% 
   group_by(genus) %>% 
-  mutate(genus_obs = n())
+  mutate(genus_obs = n()) 
 
 species_obs_count <- most_abund_cyano_per_sample %>% 
   group_by(species) %>% 
-  summarise(n_sample_obs = n())
+  summarise(n_sample_obs = n()) %>% 
+  arrange(desc(n_sample_obs))
   
 
 most_abund_cyano_per_sample %>%   
@@ -321,6 +376,7 @@ ggsave("results/plasmidsaurus/plasmidsaurus1_top_cyano_species_hits.pdf",width =
 ggsave("results/plasmidsaurus/plasmidsaurus1_top_cyano_species_hits.png",width = 5, height = 6,scale = 4)
 ```
 
+#### Less filtering
 
 
 ```{r}
@@ -348,8 +404,8 @@ abund_genus %>%
   facet_grid(run~type,scales = "free",space = "free") +
   theme()
 
-ggsave("results/plasmidsaurus/plasmidsaurus1_top_cyano_species_hits_and_assoc.pdf",width = 10, height = 4,scale = 2)
-ggsave("results/plasmidsaurus/plasmidsaurus1_top_cyano_species_hits_and_assoc.png",width = 10, height = 4,scale = 2)
+ggsave("results/plasmidsaurus/plasmidsaurus1_top_cyano_species_hits_and_assoc.pdf",width = 6, height = 6,scale = 4)
+ggsave("results/plasmidsaurus/plasmidsaurus1_top_cyano_species_hits_and_assoc.png",width = 6, height = 6,scale = 4)
 
 
 total_cyano_abund <- abund_genus %>% 
@@ -406,11 +462,22 @@ wide_genus_abund <- all_cyanos_plt_data %>%
 
 # Incorporate tree from GTDB
 ```{r}
-gtdb_tree <-  ggtree::read.tree("~/GLAMR/data/reference/GTDBtk/release220/pplacer/gtdb_r220_bac120.refpkg/gtdb_r220_bac120_decorated_unrooted.tree")
+# r220
+#gtdb_tree <-  ggtree::read.tree("~/GLAMR/data/reference/GTDBtk/release220/pplacer/gtdb_r220_bac120.refpkg/gtdb_r220_bac120_decorated_unrooted.tree")
 
-gtdb_genomes_to_species <- read_tsv("~/GLAMR/data/reference/GTDBtk/release220/taxonomy/gtdb_taxonomy.tsv",col_names = c("genome","taxonomy")) %>% 
+# r207
+gtdb_tree <-  ggtree::read.tree("~/GVHD/data/reference/GTDBtk/release207_v2/pplacer/gtdb_r207_bac120.refpkg/gtdb_r207_bac120_decorated_unrooted.tree")
+
+# r220
+# gtdb_genomes_to_species <- read_tsv("~/GLAMR/data/reference/GTDBtk/release220/taxonomy/gtdb_taxonomy.tsv",col_names = c("genome","taxonomy")) %>% 
+#   separate(taxonomy,into = c("domain","phylum","class","order","family","genus","species"),remove = FALSE,sep = ";[a-z]__") %>% 
+#   mutate(domain = str_remove(domain, "d__"))
+
+# r207
+gtdb_genomes_to_species <- read_tsv("~/GVHD/data/reference/GTDBtk/release207_v2/taxonomy/gtdb_taxonomy.tsv",col_names = c("genome","taxonomy")) %>% 
   separate(taxonomy,into = c("domain","phylum","class","order","family","genus","species"),remove = FALSE,sep = ";[a-z]__") %>% 
   mutate(domain = str_remove(domain, "d__"))
+
 
 gtdb_metadata <- read_tsv("~/GVHD/data/reference/GTDBtk/release207_v2/bac120_metadata_r207.tsv")
 
@@ -418,9 +485,8 @@ gtdb_met_dolichospermum <- gtdb_metadata %>%
   filter(str_detect(gtdb_taxonomy, "Dolichospermum")) %>%
   select(accession,gtdb_genome_representative,gtdb_representative,gtdb_taxonomy,ncbi_taxonomy)
 
-gtdb_to_ncbi <- readxl::read_excel("~/GLAMR/data/reference/GTDBtk/release220/ncbi_vs_gtdb_r220_bacteria.xlsx")
-
-
+# r220
+#gtdb_to_ncbi <- readxl::read_excel("~/GLAMR/data/reference/GTDBtk/release220/ncbi_vs_gtdb_r220_bacteria.xlsx")
 
 gtdb_tree_nodes <- gtdb_tree$node.label[]
 
@@ -428,9 +494,9 @@ cyano_tree_nodes <- gtdb_tree$node.label[which(str_detect(gtdb_tree$node.label, 
 
 doli_tree_nodes <- gtdb_tree$node.label[which(str_detect(gtdb_tree$node.label, "Dolichospermum"))]
 
-cyano_tree <- ape::extract.clade(gtdb_tree,"'96.0:o__Cyanobacteriales'")
+cyano_tree <- ape::extract.clade(gtdb_tree,"'100.0:p__Cyanobacteria'")
 
-doli_tree <- ape::extract.clade(gtdb_tree,"'99.0:g__Dolichospermum'")
+doli_tree <- ape::extract.clade(gtdb_tree,"'100.0:g__Dolichospermum'")
 
 doli_tree_info <- gtdb_genomes_to_species %>%
   filter(genome %in% doli_tree$tip.label)
@@ -450,21 +516,78 @@ str_replace(mapped_refs$genome, "_([0-9])$", ".\\1")[gtdb_tree$tip.label]
 mapped_refs_for_tree <- mapped_refs_filt %>% 
   mutate(genome_tree_name = str_replace(genome, "_([0-9])$", ".\\1")) %>% 
   filter(genome_tree_name %in% gtdb_tree$tip.label,
+         species %in% cyano_species_abund$species,
+         species %in% most_abund_cyano_per_sample$species,
          phylum == "Cyanobacteria")
 
 tree_of_observed_cyanos <- ape::keep.tip(gtdb_tree,mapped_refs_for_tree$genome_tree_name)
 
 tree_of_observed_cyanos_info <- gtdb_genomes_to_species %>%
-  filter(genome %in% tree_of_observed_cyanos$tip.label)
+  filter(genome %in% tree_of_observed_cyanos$tip.label) %>% 
+  relocate(species)
 
-ggtree(tree_of_observed_cyanos, aes(color = genus)) %<+% tree_of_observed_cyanos_info +
+tree_of_observed_cyanos$tip.label <- tree_of_observed_cyanos_info %>% 
+  arrange(match(genome, tree_of_observed_cyanos$tip.label)) %>% 
+  pull(species)
+
+
+(cyano_tree <- ggtree(tree_of_observed_cyanos, aes(color = genus)) %<+% tree_of_observed_cyanos_info +
   geom_tippoint() +
-  geom_tiplab(aes(label = species), hjust = -0.1) +
+  geom_tiplab(hjust = -0.1) +
   #theme(legend.position = "none") +
   coord_cartesian(clip = "off") +
   theme(plot.margin = margin(5, 200, 5, 5))
+)
+
 ```
 
+vertical
+```{r}
+# Create tree plot - rotated so tips are on x-axis (bottom)
+(cyano_tree_plain <- ggtree(tree_of_observed_cyanos, aes(color = genus)) %<+% tree_of_observed_cyanos_info +
+  geom_tippoint() +
+  layout_dendrogram() +
+  theme_tree() +
+  theme(
+    legend.position = "none",
+    axis.text.x = element_blank(),
+    axis.text.y = element_blank()
+  )
+)
+
+# Get phylogenetic order from the rotated tree
+tree_data <- cyano_tree_plain$data
+tip_data <- tree_data[tree_data$isTip, ]
+phylo_order <- tip_data$label[order(tip_data$y)] %>% str_replace_all(" ","_")  # Order by x now since rotated
+
+# Create heatmap with species on x-axis matching tree
+(species_abund_heatmap <- most_abund_cyano_per_sample %>% 
+  filter(species != "non_cyano",
+         species %in% phylo_order) %>% 
+  left_join(species_obs_count) %>% 
+  ggplot(aes(
+    x = factor(species, levels = phylo_order, ordered = TRUE),  # x-axis for species
+    y = reorder(samp_w_num, n_sample_obs),  # y-axis for samples
+    fill = percent_abund
+  )) +
+  geom_tile() +
+  geom_text(size = 0.9, aes(label = samp_w_num), color = "red") +
+  theme_bw() +
+  scale_fill_viridis_c(transform = "log10", labels = scales::label_comma()) +
+  scale_x_discrete(guide = guide_axis(angle = 45)) +
+  labs(x = "Species", y = "Sample number: sample name", fill = "% abundance") +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+)
+
+# Combine using patchwork with tree on top
+library(patchwork)
+cyano_tree_plain / species_abund_heatmap + 
+  plot_layout(heights = c(1, 20))
+
+ggsave("results/plasmidsaurus/heatmap_w_tree.pdf",width = 6, height = 8, scale =2)
+```
 
 
 
