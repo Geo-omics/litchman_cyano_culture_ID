@@ -372,8 +372,8 @@ most_abund_cyano_per_sample %>%
   facet_wrap(~reorder(genus,-genus_obs),scales = "free") +
   theme()
 
-ggsave("results/plasmidsaurus/plasmidsaurus1_top_cyano_species_hits.pdf",width = 5, height = 6,scale = 4)
-ggsave("results/plasmidsaurus/plasmidsaurus1_top_cyano_species_hits.png",width = 5, height = 6,scale = 4)
+ggsave("results/plasmidsaurus/plasmidsaurus1_top_cyano_species_hits.pdf",width = 5, height = 8,scale = 4)
+ggsave("results/plasmidsaurus/plasmidsaurus1_top_cyano_species_hits.png",width = 5, height = 8,scale = 4)
 ```
 
 #### Less filtering
