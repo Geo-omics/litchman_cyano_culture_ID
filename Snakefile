@@ -82,6 +82,48 @@ rule map_to_refdb:
         samtools faidx {input.gtdb_refs} $(cat {output.ref_hits}) > {output.ref_hits_fasta}
         """
 
+rule run_silva_mapping:
+    input:
+        expand("data/plasmidsaurus_SILVA_mapping/{sample}.bam", sample = samples)
+
+rule map_to_silva:
+    input:
+        seqs = "data/plasmidsaurus/{sample}.fastq",
+        gtdb_refs = "data/reference/silva_nr99_v138.1_train_set_numbered.fa.gz"
+    output:
+        mappings = "data/plasmidsaurus_SILVA_mapping/{sample}.bam",
+        unsorted_bam = temp("data/plasmidsaurus_SILVA_mapping/{sample}--unsorted.bam"),
+        unfiltered_bam = temp("data/plasmidsaurus_SILVA_mapping/{sample}--unfiltered.bam"),
+        # ref_hits = "data/plasmidsaurus_SILVA_mapping/{sample}_ref_hits.txt",
+        # ref_hits_fasta = "data/plasmidsaurus_SILVA_mapping/{sample}_ref_hits.fasta",
+    conda: "code/minimap2.yaml"
+    resources: cpus = 4
+    shell:
+        """
+        minimap2 -x map-ont \
+                -t {resources.cpus} \
+                --secondary=no \
+                -a {input.gtdb_refs} {input.seqs} | \
+            samtools view -b -F 4 -o {output.unfiltered_bam}
+
+        filterBam \
+            --in {output.unfiltered_bam} \
+            --out {output.unsorted_bam} \
+            --minCover 80 \
+            --minId 95
+
+        # Create an index for the BAM file
+        samtools sort -o {output.mappings} -@ {resources.cpus} {output.unsorted_bam}
+        samtools index -@ {resources.cpus} {output.mappings}
+        """
+
+        # List of reference sequences aligned to
+        #samtools view {output.mappings} | awk '{{print $3}}' | sort | uniq > {output.ref_hits}
+
+        # Make fasta of aligned references only
+        #samtools faidx {input.gtdb_refs} $(cat {output.ref_hits}) > {output.ref_hits_fasta}
+
+
 rule run_ref_cluster:
     input:
         expand("data/plasmidsaurus_clusters_w_refs/{sample}/{sample}_cluster.tsv", sample = samples)
