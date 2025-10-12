@@ -6,6 +6,7 @@ knitr::opts_knit$set(root.dir = here::here("~/projects/2023_dolicho_litchman/"))
 library(tidyverse)
 library(dada2)
 library(mirai)
+library(ggtree)
 
 # which function to prefer in case of conflicting function names
 conflicted::conflicts_prefer(dplyr::select(), dplyr::rename(), dplyr::filter(), dplyr::rename(),base::as.data.frame())
@@ -49,17 +50,15 @@ make_reads_summary <- in_parallel(function(fastq_path,sample_name){
     dplyr::mutate(sample = sample_name,
                   seq_length = nchar(seq))
   
+  return(fastq_df)
 })
 
 # Read in results from all samples using the fuction above and combine in to one table
 daemons(6) # For faster parallel processing
-
-read_summary_res <- map2_df(reads$path, 
-                            reads$sample_name,
-                            make_reads_summary,
-                            .progress = TRUE) %>% 
-  rbind() # combine the results from all the samples into one table
-
+read_summary_res <- map2_df(.x = reads$path, 
+                            .y = reads$sample_name,
+                            .f =  make_reads_summary,
+                            .progress = TRUE)
 daemons(0)
 
 # Plot of read length per run
@@ -80,15 +79,18 @@ read_summary2 <- read_summary_res %>%
             n_seqs = n()) 
 
 
-read_summary2 %>% 
+(read_qc_plt <- read_summary2 %>% 
   ggplot(aes(n_seqs, median_length,colour = run)) +
   geom_point() +
   theme_bw() +
   labs(x = "# of reads",
        y = "Median read length")
-
+)
 ggsave("results/plasmidsaurus/read_stats.pdf",width =4, height =3, scale = 1.5)
 ggsave("results/plasmidsaurus/read_stats.png",width =4, height =3, scale = 1.5)
+
+read_qc_plt %>% plotly::ggplotly()
+
 ```
 
 ## Read mapping to GTDB database
@@ -99,6 +101,8 @@ ggsave("results/plasmidsaurus/read_stats.png",width =4, height =3, scale = 1.5)
 bam_files <- Sys.glob("~/projects/2023_dolicho_litchman/data/plasmidsaurus_GTDB_mapping/*.bam") %>% # find all the .bam files with which reads mapped to each reference 16S sequence
   data.frame(path = .) %>% # make a table
   unglue::unglue_unnest(path, "/geomicro/data2/kiledal/projects/2023_dolicho_litchman/data/plasmidsaurus_GTDB_mapping/{sample_name}.bam",remove = FALSE) # pull out sample names into a column
+
+bam_path <- bam_files$path[1]
 
 # Function to read in bam files and the number of reads mapped to each reference
 # All packages are fully declared so this can be run in parallel with mirai (much faster than sequentially processing all mapping results)
@@ -113,15 +117,18 @@ make_mapping_summary <- in_parallel(function(bam_path,sample_name){
     tidyr::separate(seqnames, # from the reference read name and taxonomy, break this out into columns for each tax level
                     into = c("kingdom", "phylum", "class", "order", "family","genus","species"),
                     sep = ";",remove = FALSE) %>% 
-    dplyr::mutate(genome = str_remove(species, ".*\\(") %>% str_remove("\\)"), # pull out genome names from the species taxonomy
-           species = str_remove(species, "\\(.*")) # make the species not have the genome name appended
+    dplyr::mutate(genome = stringr::str_remove(species, ".*\\(") %>% str_remove("\\)"), # pull out genome names from the species taxonomy
+           species = stringr::str_remove(species, "\\(.*")) # make the species not have the genome name appended
+  
+  return(gtdb_hits)
 })
 
 # Read in results for mapping results from all samples
-daemons(6) # for parallel processing
+daemons(16) # for parallel processing
 
 gtdb_mapping_res <- map2(bam_files$path, bam_files$sample_name,make_mapping_summary,.progress = TRUE) %>% list_rbind()
 daemons(0)
+
 
 # Get a list of which references had any reads mapped to them
 mapped_refs <- gtdb_mapping_res %>% 
@@ -191,13 +198,14 @@ abund_genus <- gtdb_mapping_res %>%
          samp_w_num = str_glue("{culture_num}: {samp_prefix}{culture_num}"), # build sample name and number
          #samp_num = as.numeric(samp_num),
          culture_num = as.numeric(culture_num),
+         culture_name = str_glue("{samp_prefix}{culture_num}") %>% str_remove("rerun_"),
          #samp_w_num = fct_reorder(samp_w_num, samp_num),
   )
 
 # Make sure samples where no cyanos were observed are still shown on plots
 no_cyano_genus <- abund_genus %>% 
   ungroup() %>% 
-  select(sample,run,samp_num,samp_prefix,samp_w_num,culture_num) %>% 
+  select(sample,run,samp_num,samp_prefix,samp_w_num,culture_num,culture_name) %>% 
   distinct() %>% 
   anti_join(abund_genus %>% ungroup() %>% 
   filter(phylum == "Cyanobacteria",
@@ -325,6 +333,36 @@ abund_genus %>%
 
 ggsave("results/plasmidsaurus/cyano_genus_abundance_clustered.pdf",width = 6, height = 16, scale = 2)
 
+# plot cyano genus abundance for run VPLQD6 samples
+abund_genus %>% 
+  filter(phylum == "Cyanobacteria",
+         mapped > 1) %>% 
+  group_by(sample,samp_num,samp_w_num) %>% 
+  arrange(desc(percent_abund)) %>% 
+  mutate(rank = row_number()) %>%
+  left_join(cyano_genus_abund %>% select(genus, mean, n_samples)) %>% 
+  bind_rows(no_cyano_genus) %>% 
+  left_join(most_abund_cyano_genus_per_sample) %>% 
+  left_join(genus_obs_count) %>% 
+  filter(run == "VPLQD6",percent_abund > 0) %>% 
+  #filter(rank == 1) %>% # if only want to visualize the most abundant cyano in each sample
+  ggplot(aes(#x = factor(genus,levels = taxa_hclust_order,ordered = TRUE), # order genus by hclust
+             x = reorder(genus, -n_samples),
+             y = factor(sample,levels = sample_hclust_order, ordered = TRUE), # order samples by hclust
+             fill = percent_abund)) +
+  geom_tile() +
+  theme_bw() +
+  scale_fill_viridis_c(transform = "log10",labels = scales::label_comma()) +
+  scale_x_discrete(guide = guide_axis(angle = -35)) +
+  scale_y_discrete(labels = sample_labels) + # show the samp_w_num instead of sample (which has run info, etc and can't be easily tied to the culture)
+  labs(x = "Genus", y = "Sample number: sample name", fill = "% abundace",
+       #caption = str_glue("There are {abund_genus$samp_w_num %>% unique() %>% length()} samples in this figure")
+       ) +
+  facet_grid(factor(most_abund_cyano_genus,levels = genus_obs_count$genus,ordered = TRUE)~.,scales = "free",space = "free")
+
+ggsave("results/plasmidsaurus/cyano_genus_abundance_clustered_runVPLQD6.pdf",width = 6, height = 6, scale = 2)
+
+
 # Break apart by primary genus more aggresively
 (test <- abund_genus %>% 
   filter(phylum == "Cyanobacteria",
@@ -375,6 +413,7 @@ abund_species <- gtdb_mapping_res %>%
          samp_w_num = str_glue("{culture_num}: {samp_prefix}{culture_num}"),
          #samp_num = as.numeric(samp_num),
          culture_num = as.numeric(culture_num),
+         culture_name = str_glue("{samp_prefix}{culture_num}") %>% str_remove("rerun_"),
          #samp_w_num = fct_reorder(samp_w_num, samp_num),
          ) %>% 
   write_tsv("results/plasmidsaurus/species_abundance.tsv")
@@ -517,6 +556,8 @@ wide_genus_abund <- all_cyanos_plt_data %>%
 
 
 #### Incorporate tree from GTDB
+
+##### Read in tree
 ```{r}
 # r220
 #gtdb_tree <-  ggtree::read.tree("~/GLAMR/data/reference/GTDBtk/release220/pplacer/gtdb_r220_bac120.refpkg/gtdb_r220_bac120_decorated_unrooted.tree")
@@ -566,6 +607,7 @@ ggtree(doli_tree, aes(color = species)) %<+% doli_tree_info +
   theme(plot.margin = margin(5, 200, 5, 5))
 ```
 
+subset to cyanos only
 ```{r}
 str_replace(mapped_refs$genome, "_([0-9])$", ".\\1")[gtdb_tree$tip.label]
 
@@ -597,10 +639,29 @@ tree_of_observed_cyanos$tip.label <- tree_of_observed_cyanos_info %>%
 
 ```
 
-vertical
+##### Tree on top of culture tiles
 ```{r}
+# Read in data from previous Illumina MiSeq run (~96 cultures, run in 2023)
+miseq_data_for_merge <- cyano_plot_long %>% 
+  group_by(Name) %>% 
+  filter(!is.na(Species)) %>% 
+  slice_max(order_by = abund, n = 1) %>% 
+  mutate(genome_tree_name = str_remove(Species,".*\\(") %>% str_remove("\\)") %>% str_replace("_1$",".1"),
+    Species = str_remove(Species,"\\(.*"),
+         seq_type = "miseq") %>% 
+  select(culture_name = "Name",lake = "Lake", species = "Species", seq_type,genome_tree_name) %>% 
+  distinct()
+
+# Get names of genomes in the tree
+gtdb_tips <- gtdb_tree$tip.label %>% data.frame()
+
+# Don't inclue cultues that are only picocyanobacteria
+picos_to_remove <- c("Vulcanococcus_limneticus","NIES-981_sp018399015","LMEP-10873_sp005110395")
+
 # Create tree plot - rotated so tips are on x-axis (bottom)
-(cyano_tree_plain <- ggtree(tree_of_observed_cyanos, aes(color = genus)) %<+% tree_of_observed_cyanos_info +
+(cyano_tree_plain <- ape::keep.tip(gtdb_tree,unique(c(mapped_refs_for_tree$genome_tree_name,miseq_data_for_merge$genome_tree_name))) %>% 
+    ape::drop.tip(picos_to_remove) %>%  
+    ggtree(aes(color = genus)) %<+% tree_of_observed_cyanos_info +
   geom_tippoint() +
   layout_dendrogram() +
   theme_tree() +
@@ -611,18 +672,24 @@ vertical
   )
 )
 
-# Get phylogenetic order from the rotated tree
+# Get phylogenetic order from the rotated tree, used for matching the order in the tile plot
 tree_data <- cyano_tree_plain$data
 tip_data <- tree_data[tree_data$isTip, ]
 phylo_order <- tip_data$label[order(tip_data$y)] %>% str_replace_all(" ","_")  # Order by x now since rotated
 
-# Create heatmap with species on x-axis matching tree
-(species_abund_heatmap <- most_abund_cyano_per_sample %>% 
+phylo_order_df <- phylo_order %>% 
+  data.frame(genome_tree_name = .) %>% 
+  mutate(plot_order = row_number())
+
+# Create abundance heatmap with species on x-axis matching tree
+(species_abund_heatmap <- most_abund_cyano_per_sample %>%
+  left_join(gtdb_genomes_to_species %>% select(species, genome_tree_name = "genome") %>% mutate(species = str_replace(species, " ","_"))) %>% 
   filter(species != "non_cyano",
-         species %in% phylo_order) %>% 
+         genome_tree_name %in% phylo_order) %>% 
   left_join(species_obs_count) %>% 
+    left_join(phylo_order_df) %>% 
   ggplot(aes(
-    x = factor(species, levels = phylo_order, ordered = TRUE),  # x-axis for species
+    x = reorder(species, plot_order),  # x-axis for species
     y = reorder(samp_w_num, n_sample_obs),  # y-axis for samples
     fill = percent_abund
   )) +
@@ -643,7 +710,267 @@ cyano_tree_plain / species_abund_heatmap +
   plot_layout(heights = c(1, 20))
 
 ggsave("results/plasmidsaurus/heatmap_w_tree.pdf",width = 6, height = 8, scale =2)
+
 ```
+Color cultures by lake, include tree
+```{r}
+# Prepare data for figure
+species_source_heatmap_df <- most_abund_cyano_per_sample %>% 
+    left_join(gtdb_genomes_to_species %>% select(species, genome_tree_name = "genome") %>% mutate(species = str_replace(species, " ","_"))) %>% 
+  filter(species != "non_cyano",
+          genome_tree_name %in% phylo_order) %>% 
+  left_join(species_obs_count) %>% 
+    mutate(lake = case_when(str_detect(samp_prefix, "WE") ~ "Erie",
+                            str_detect(samp_w_num, "O4E373") ~ "Erie",
+                            str_detect(samp_prefix, "SB") ~ "Saginaw Bay",
+                            str_detect(samp_prefix, "SS|SM") ~ "Superior",
+                            str_detect(samp_prefix, "GB") ~ "Greeen Bay",
+                            str_detect(samp_prefix, "EO|EB|EXX") ~ "Saundusky",
+                            str_detect(samp_prefix, "VIC|K") ~ "Victoria",
+                            .default = "Other"
+                            )) %>%
+    bind_rows(miseq_data_for_merge) %>% 
+  left_join(phylo_order_df) %>% 
+  left_join(progress_data %>% 
+              filter(!is.na(culture_num)) %>%  
+              select(culture_num, traits = "Trait Data Available") %>% 
+              distinct()) %>% 
+  filter(lake != "Victoria",
+         !species %in% picos_to_remove) 
+  
+# Tile plot of the cultures
+(species_source_heatmap <- species_source_heatmap_df %>% ggplot(aes(
+    x = reorder(species, plot_order),  # x-axis for species
+    y = reorder(culture_name, -plot_order),  # y-axis for samples
+    fill = lake
+  )) +
+  geom_tile(color = "grey80") +
+  geom_point(data = . %>% filter(traits == TRUE),aes(shape = traits)) +
+  #geom_text(size = 0.9, aes(label = samp_w_num), color = "red") +
+  theme_bw() +
+  #scale_fill_viridis_c(transform = "log10", labels = scales::label_comma()) +
+  scale_x_discrete(guide = guide_axis(angle = -35)) +
+    scale_fill_manual(values = c("#84a379", "#cc6060","#ebb267", "#8854ab","#7AADE6","#d9d773")) +
+  labs(x = "Species", 
+       y = "Culture", 
+       fill = "Lake Origin",
+       shape = "Traits\nMeasured") +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1), 
+    axis.text.y = element_text(size = 5)
+  )
+)
+
+ggsave("results/plasmidsaurus/heatmap_cleaned.pdf",width = 6, height = 8, scale =2)
+
+# Remake the tree figure, makes sure the included tree leaves match tile plot after filtering
+(cyano_tree_plain2 <- ape::keep.tip(gtdb_tree,unique(species_source_heatmap_df$genome_tree_name)) %>% 
+    ape::drop.tip(picos_to_remove) %>%  
+    ggtree(aes(color = genus)) %<+% tree_of_observed_cyanos_info +
+  geom_tippoint() +
+  layout_dendrogram() +
+  theme_tree() +
+  theme(
+    legend.position = "none",
+    axis.text.x = element_blank(),
+    axis.text.y = element_blank()
+  )
+)
+
+
+# Combine using patchwork with tree on top
+library(patchwork)
+cyano_tree_plain2 / species_source_heatmap + 
+  plot_layout(heights = c(1, 20))
+
+ggsave("results/plasmidsaurus/culture_origin_w_tree.pdf",width = 6, height = 8, scale =2)
+```
+
+
+
+
+##### Tree on the left, cultures horizontally
+```{r}
+(species_source_heatmap_horiz <- species_source_heatmap_df %>% 
+   ggplot(aes(
+    y = reorder(species, plot_order),  # x-axis for species
+    x = reorder(culture_name, -plot_order),  # y-axis for samples
+    fill = lake
+  )) +
+  geom_tile(color = "grey80") +
+  geom_point(data = . %>% filter(traits == TRUE),aes(shape = traits)) +
+   geom_text(aes(label = culture_name),angle = 90, size = 2,hjust = 0, position = position_nudge(y = .5)) + 
+  #geom_text(size = 0.9, aes(label = samp_w_num), color = "red") +
+  theme_bw() +
+  #scale_fill_viridis_c(transform = "log10", labels = scales::label_comma()) +
+  scale_x_discrete(guide = guide_axis(angle = -35)) +
+    scale_fill_manual(values = c("#84a379", "#cc6060","#ebb267", "#8854ab","#7AADE6","#d9d773")) +
+  labs(y = NULL, 
+       x = "Cultures", 
+       fill = "Lake Origin",
+       shape = "Traits\nMeasured") +
+  theme(
+    #axis.text.x = element_text(angle = 55, hjust = 1,size = 5),
+    axis.text.x = element_blank(), axis.ticks.x = element_blank(),
+    panel.grid.major.x = element_blank(),
+    panel.grid.major.y = element_line( size=.1, color="black" ) 
+  ) 
+)
+
+ggsave("results/plasmidsaurus/heatmap_cleaned_horizontal.pdf",width = 6, height = 8, scale =2)
+
+(cyano_tree_plain2_horiz <- ape::keep.tip(gtdb_tree,unique(species_source_heatmap_df$genome_tree_name)) %>% 
+    ape::drop.tip(picos_to_remove) %>%  
+    ggtree() %<+%  tree_of_observed_cyanos_info + 
+  geom_tippoint() +
+  #layout_dendrogram() +
+  theme_tree() +
+  theme(
+    legend.position = "none",
+    axis.text.x = element_blank(),
+    axis.text.y = element_blank()
+  )
+)
+
+
+# Combine using patchwork with tree on top
+library(patchwork)
+cyano_tree_plain2_horiz + species_source_heatmap_horiz + 
+  plot_layout(widths = c(1, 20),guides = "collect") & theme(legend.position = "top") & scale_y_discrete(expand = expansion(mult = c(0.02, .1)))
+
+ggsave("results/plasmidsaurus/culture_origin_w_tree_horiz.pdf",width = 10, height = 4, scale =2)
+```
+
+###### Summarized at genus
+
+```{r}
+
+# Select one representative per genus
+representatives <- species_source_heatmap_df %>%
+  mutate(genus = if_else(is.na(genus), str_remove_all(species, "_.*"), genus)) %>% 
+  select(genus, species, genome_tree_name) %>% distinct() %>% 
+  group_by(genus) %>%
+  slice(1) %>%
+  pull(species)  # Replace with your actual tip label column name
+
+# Subset the tree
+library(ape)
+filtered_tree <- keep.tip(tree_of_observed_cyanos, str_replace(representatives,"_", " "))
+
+# Filter the info dataframe
+filtered_info <- tree_of_observed_cyanos_info %>%
+  filter(species %in% representatives)
+
+# Plot
+(cyano_tree_genus <- ggtree(filtered_tree) %<+% filtered_info +
+  geom_tippoint() +
+  #geom_tiplab(aes(label = genus),hjust = -0.1) +
+  coord_cartesian(clip = "off") +
+  theme(plot.margin = margin(5, 200, 5, 5))
+)
+
+
+(genus_source_heatmap_horiz <- species_source_heatmap_df %>% 
+    mutate(genus = if_else(is.na(genus), str_remove_all(species, "_.*"), genus)) %>% 
+   ggplot(aes(
+    y = reorder(genus, plot_order),  # x-axis for species
+    x = reorder(culture_name, -plot_order),  # y-axis for samples
+    fill = lake
+  )) +
+  geom_tile(color = "grey80") +
+  geom_point(data = . %>% filter(traits == TRUE),aes(shape = traits)) +
+   geom_text(aes(label = culture_name),angle = 90, size = 2,hjust = 0, position = position_nudge(y = .5)) + 
+  #geom_text(size = 0.9, aes(label = samp_w_num), color = "red") +
+  theme_bw() +
+  #scale_fill_viridis_c(transform = "log10", labels = scales::label_comma()) +
+  scale_x_discrete(guide = guide_axis(angle = -35)) +
+    scale_fill_manual(values = c("#84a379", "#cc6060","#ebb267", "#8854ab","#7AADE6","#d9d773")) +
+  labs(y = NULL, 
+       x = "Cultures", 
+       fill = "Lake Origin",
+       shape = "Traits\nMeasured") +
+  theme(
+    #axis.text.x = element_text(angle = 55, hjust = 1,size = 5),
+    axis.text.x = element_blank(), axis.ticks.x = element_blank(),
+    panel.grid.major.x = element_blank(),
+    panel.grid.major.y = element_line( size=.1, color="black" ) 
+  ) 
+)
+
+
+(cyano_tree_plain2_horiz_genus <- ape::keep.tip(gtdb_tree,filtered_info$genome) %>% 
+    ape::drop.tip(picos_to_remove) %>%  
+    ggtree() %<+%  tree_of_observed_cyanos_info + 
+  geom_tippoint() +
+  #layout_dendrogram() +
+  theme_tree() +
+  theme(
+    legend.position = "none",
+    axis.text.x = element_blank(),
+    axis.text.y = element_blank()
+  )
+)
+
+
+# Combine using patchwork with tree on top
+library(patchwork)
+cyano_tree_plain2_horiz_genus + genus_source_heatmap_horiz + 
+  plot_layout(widths = c(1, 20),guides = "collect") & theme(legend.position = "top") & scale_y_discrete(expand = expansion(mult = c(0.02, .1)))
+
+ggsave("results/plasmidsaurus/culture_origin_w_tree_horiz.pdf",width = 10, height = 4, scale =2)
+```
+
+
+
+##### Horizontal with only trait measured species
+```{r}
+(species_source_heatmap_horiz_traits <- species_source_heatmap_df %>% 
+   filter(traits == TRUE) %>% 
+   ggplot(aes(
+    y = reorder(species, plot_order),  # x-axis for species
+    x = reorder(culture_name, -plot_order),  # y-axis for samples
+    fill = lake
+  )) +
+  geom_tile() +
+  #geom_point(data = . %>% filter(traits == TRUE),aes(shape = traits)) +
+  #geom_text(size = 0.9, aes(label = samp_w_num), color = "red") +
+  theme_bw() +
+  #scale_fill_viridis_c(transform = "log10", labels = scales::label_comma()) +
+  scale_x_discrete(guide = guide_axis(angle = -35)) +
+    scale_fill_manual(values = c("#84a379", "#cc6060","#ebb267", "#8854ab","#7AADE6","#d9d773")) +
+  labs(y = NULL, 
+       x = "Culture", 
+       fill = "Lake Origin",
+       shape = "Traits\nMeasured") +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+)
+
+ggsave("results/plasmidsaurus/heatmap_cleaned_traitsOnly_horizontal.pdf",width = 6, height = 8, scale =2)
+
+(cyano_tree_plain2_horiz_traits <- ape::keep.tip(gtdb_tree,unique(species_source_heatmap_horiz_traits@data$genome_tree_name)) %>% 
+    ape::drop.tip(picos_to_remove) %>%  
+    ggtree() %<+% tree_of_observed_cyanos_info +
+  geom_tippoint() +
+  #layout_dendrogram() +
+  theme_tree() +
+  theme(
+    legend.position = "none",
+    axis.text.x = element_blank(),
+    axis.text.y = element_blank()
+  )
+)
+
+
+# Combine using patchwork with tree on top
+library(patchwork)
+cyano_tree_plain2_horiz_traits + species_source_heatmap_horiz_traits + 
+  plot_layout(widths = c(1, 20))
+
+ggsave("results/plasmidsaurus/culture_origin_w_tree_traitsOnly_horiz.pdf",width = 5, height = 2.5, scale =2)
+```
+
 
 
 
