@@ -648,7 +648,16 @@ miseq_data_for_merge <- cyano_plot_long %>%
   slice_max(order_by = abund, n = 1) %>% 
   mutate(genome_tree_name = str_remove(Species,".*\\(") %>% str_remove("\\)") %>% str_replace("_1$",".1"),
     Species = str_remove(Species,"\\(.*"),
-         seq_type = "miseq") %>% 
+         seq_type = "miseq",
+    Lake = case_when(str_detect(Name, "WE") ~ "Lake Erie",
+                            str_detect(Name, "O4E373") ~ "Lake Erie",
+                            str_detect(Name, "SB") ~ "Saginaw Bay",
+                            str_detect(Name, "SS|SM") ~ "Lake Superior",
+                            str_detect(Name, "GB") ~ "Lake Michigan",
+                            str_detect(Name, "EO|EB|EXX|EO") ~ "Sandusky Bay",
+                            str_detect(Name, "VIC|K") ~ "Lake Victoria",
+                            str_detect(Name,"^EO") ~ "Sandusky Bay",
+                            .default = "Other")) %>% 
   select(culture_name = "Name",lake = "Lake", species = "Species", seq_type,genome_tree_name) %>% 
   distinct()
 
@@ -714,19 +723,28 @@ ggsave("results/plasmidsaurus/heatmap_w_tree.pdf",width = 6, height = 8, scale =
 ```
 Color cultures by lake, include tree
 ```{r}
+
+traits_cultures <- c("EO2188","2SB267","2SB326","KKB28","2SB263","2SB264","2SB275","2SB300","2SB303","2SB308","2SB321","2SB324","2WE242",
+                     "2WE394","02WE397","04WE367","04WE368","04WE371","04WE373","09WE377","09WE379","09WE383","09WE386","09WE387",
+                     "09WE389","12WE350","12WE351","14SB282","14SB292","14SB345","14SB352","14SB353","14SB358","EB7","EB10","EB13","EB36",
+                     "EBC157","EO01","EO02","EO05","EO06","EO08","EO32","EO62","ESB332","ESB334","GB107","GB110","GB129","GB227","GB232",
+                     "GB83","GB84","GB842","GB842","GB87","GB93","GB95","KKB10", "KKB15", "KKB29", "KNS38", "KNS44", "KNS5", "KSM37",
+                     "SM19", "SM21", "SM24", "SM25", "SM39", "SM40", "SM50","SM59", "SM61", "SM68", "SM72", "SM79", "SM81", "SM82",
+                     "SS17", "SS277")
+
 # Prepare data for figure
 species_source_heatmap_df <- most_abund_cyano_per_sample %>% 
     left_join(gtdb_genomes_to_species %>% select(species, genome_tree_name = "genome") %>% mutate(species = str_replace(species, " ","_"))) %>% 
   filter(species != "non_cyano",
           genome_tree_name %in% phylo_order) %>% 
   left_join(species_obs_count) %>% 
-    mutate(lake = case_when(str_detect(samp_prefix, "WE") ~ "Erie",
-                            str_detect(samp_w_num, "O4E373") ~ "Erie",
+    mutate(lake = case_when(str_detect(samp_prefix, "WE") ~ "Lake Erie",
+                            str_detect(samp_w_num, "O4E373") ~ "Lake Erie",
                             str_detect(samp_prefix, "SB") ~ "Saginaw Bay",
-                            str_detect(samp_prefix, "SS|SM") ~ "Superior",
-                            str_detect(samp_prefix, "GB") ~ "Greeen Bay",
-                            str_detect(samp_prefix, "EO|EB|EXX") ~ "Saundusky",
-                            str_detect(samp_prefix, "VIC|K") ~ "Victoria",
+                            str_detect(samp_prefix, "SS|SM") ~ "Lake Superior",
+                            str_detect(samp_prefix, "GB") ~ "Lake Michigan",
+                            str_detect(samp_prefix, "EO|EB|EXX|EO") ~ "Sandusky Bay",
+                            str_detect(samp_prefix, "VIC|K") ~ "Lake Victoria",
                             .default = "Other"
                             )) %>%
     bind_rows(miseq_data_for_merge) %>% 
@@ -735,8 +753,9 @@ species_source_heatmap_df <- most_abund_cyano_per_sample %>%
               filter(!is.na(culture_num)) %>%  
               select(culture_num, traits = "Trait Data Available") %>% 
               distinct()) %>% 
-  filter(lake != "Victoria",
-         !species %in% picos_to_remove) 
+  filter(lake != "Lake Victoria",
+         !species %in% picos_to_remove) %>% 
+  mutate(traits = culture_name %in% traits_cultures)
   
 # Tile plot of the cultures
 (species_source_heatmap <- species_source_heatmap_df %>% ggplot(aes(
@@ -753,7 +772,7 @@ species_source_heatmap_df <- most_abund_cyano_per_sample %>%
     scale_fill_manual(values = c("#84a379", "#cc6060","#ebb267", "#8854ab","#7AADE6","#d9d773")) +
   labs(x = "Species", 
        y = "Culture", 
-       fill = "Lake Origin",
+       fill = "Source",
        shape = "Traits\nMeasured") +
   theme(
     axis.text.x = element_text(angle = 45, hjust = 1), 
@@ -807,7 +826,7 @@ ggsave("results/plasmidsaurus/culture_origin_w_tree.pdf",width = 6, height = 8, 
     scale_fill_manual(values = c("#84a379", "#cc6060","#ebb267", "#8854ab","#7AADE6","#d9d773")) +
   labs(y = NULL, 
        x = "Cultures", 
-       fill = "Lake Origin",
+       fill = "Source",
        shape = "Traits\nMeasured") +
   theme(
     #axis.text.x = element_text(angle = 55, hjust = 1,size = 5),
@@ -851,18 +870,20 @@ representatives <- species_source_heatmap_df %>%
   select(genus, species, genome_tree_name) %>% distinct() %>% 
   group_by(genus) %>%
   slice(1) %>%
-  pull(species)  # Replace with your actual tip label column name
+  pull(genome_tree_name)  # Replace with your actual tip label column name
 
 # Subset the tree
 library(ape)
-filtered_tree <- keep.tip(tree_of_observed_cyanos, str_replace(representatives,"_", " "))
+filtered_tree <- keep.tip(gtdb_tree, representatives)
 
 # Filter the info dataframe
-filtered_info <- tree_of_observed_cyanos_info %>%
-  filter(species %in% representatives)
+
+filtered_info <- gtdb_genomes_to_species %>%
+  filter(genome %in% filtered_tree$tip.label) %>% 
+  relocate(genome)
 
 # Plot
-(cyano_tree_genus <- ggtree(filtered_tree) %<+% filtered_info +
+(cyano_tree_genus <- ggtree(filtered_tree, aes(color = genus)) %<+% filtered_info +
   geom_tippoint() +
   #geom_tiplab(aes(label = genus),hjust = -0.1) +
   coord_cartesian(clip = "off") +
@@ -870,6 +891,7 @@ filtered_info <- tree_of_observed_cyanos_info %>%
 )
 
 
+# Horizontal cultures
 (genus_source_heatmap_horiz <- species_source_heatmap_df %>% 
     mutate(genus = if_else(is.na(genus), str_remove_all(species, "_.*"), genus)) %>% 
    ggplot(aes(
@@ -887,7 +909,7 @@ filtered_info <- tree_of_observed_cyanos_info %>%
     scale_fill_manual(values = c("#84a379", "#cc6060","#ebb267", "#8854ab","#7AADE6","#d9d773")) +
   labs(y = NULL, 
        x = "Cultures", 
-       fill = "Lake Origin",
+       fill = "Source",
        shape = "Traits\nMeasured") +
   theme(
     #axis.text.x = element_text(angle = 55, hjust = 1,size = 5),
@@ -915,9 +937,62 @@ filtered_info <- tree_of_observed_cyanos_info %>%
 # Combine using patchwork with tree on top
 library(patchwork)
 cyano_tree_plain2_horiz_genus + genus_source_heatmap_horiz + 
-  plot_layout(widths = c(1, 20),guides = "collect") & theme(legend.position = "top") & scale_y_discrete(expand = expansion(mult = c(0.02, .1)))
+  plot_layout(widths = c(1, 20),guides = "collect") & theme(legend.position = "top") & scale_y_discrete(expand = expansion(mult = c(0.02, .3)))
 
-ggsave("results/plasmidsaurus/culture_origin_w_tree_horiz.pdf",width = 10, height = 4, scale =2)
+ggsave("results/plasmidsaurus/culture_origin_w_GenusTree_horiz.pdf",width = 10, height = 2, scale =2)
+
+
+
+# Vertical cultures
+(genus_source_heatmap_vert <- species_source_heatmap_df %>% 
+    mutate(genus = if_else(is.na(genus), str_remove_all(species, "_.*"), genus)) %>% 
+   ggplot(aes(
+    x = reorder(genus, plot_order),  # x-axis for species
+    y = reorder(culture_name, -plot_order),  # y-axis for samples
+    fill = lake
+  )) +
+  geom_tile(color = "grey80") +
+  geom_point(data = . %>% filter(traits == TRUE),aes(shape = traits)) +
+  #geom_text(aes(label = culture_name), size = 2,hjust = 0, position = position_nudge(x = .5)) + 
+  theme_bw() +
+  #scale_fill_viridis_c(transform = "log10", labels = scales::label_comma()) +
+  scale_x_discrete(guide = guide_axis(angle = -35)) +
+    scale_fill_manual(values = c("#84a379", "#cc6060","#ebb267", "#8854ab","#7AADE6","#d9d773")) +
+  labs(x = NULL, 
+       y = "Cultures", 
+       fill = "Source",
+       shape = "Traits\nMeasured") +
+  theme(
+    #axis.text.x = element_text(angle = 55, hjust = 1,size = 5),
+    #axis.text.y = element_blank(), axis.ticks.y = element_blank(),
+    axis.text.y = element_text(size = 5),
+    #panel.grid.major.y = element_blank(),
+    panel.grid.major.x = element_line( size=.1, color="black" ) 
+  ) 
+)
+
+
+(cyano_tree_plain2_vert_genus <- ape::keep.tip(gtdb_tree,filtered_info$genome) %>% 
+    ape::drop.tip(picos_to_remove) %>%  
+    ggtree() %<+%  tree_of_observed_cyanos_info + 
+  geom_tippoint() +
+  layout_dendrogram() +
+  theme_tree() +
+  theme(
+    legend.position = "none",
+    axis.text.x = element_blank(),
+    axis.text.y = element_blank()
+  )
+)
+
+
+# Combine using patchwork with tree on top
+library(patchwork)
+cyano_tree_plain2_vert_genus / genus_source_heatmap_vert + 
+  plot_layout(heights = c(1, 20),guides = "collect") 
+
+ggsave("results/plasmidsaurus/culture_origin_w_GenusTree_vert.pdf",width = 3, height = 8, scale =2)
+
 ```
 
 
@@ -940,7 +1015,7 @@ ggsave("results/plasmidsaurus/culture_origin_w_tree_horiz.pdf",width = 10, heigh
     scale_fill_manual(values = c("#84a379", "#cc6060","#ebb267", "#8854ab","#7AADE6","#d9d773")) +
   labs(y = NULL, 
        x = "Culture", 
-       fill = "Lake Origin",
+       fill = "Source",
        shape = "Traits\nMeasured") +
   theme(
     axis.text.x = element_text(angle = 45, hjust = 1)
@@ -968,7 +1043,7 @@ library(patchwork)
 cyano_tree_plain2_horiz_traits + species_source_heatmap_horiz_traits + 
   plot_layout(widths = c(1, 20))
 
-ggsave("results/plasmidsaurus/culture_origin_w_tree_traitsOnly_horiz.pdf",width = 5, height = 2.5, scale =2)
+ggsave("results/plasmidsaurus/culture_origin_w_tree_traitsOnly_horiz.pdf",width = 6, height = 2.5, scale =2.5)
 ```
 
 
