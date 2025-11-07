@@ -4,7 +4,7 @@ output: html_notebook
 ---
 
 ```{r setup, include=FALSE}
-knitr::opts_knit$set(root.dir = here::here("")) # sets working directory to project root dir
+knitr::opts_knit$set(root.dir = here::here("~/projects/2023_dolicho_litchman/")) # sets working directory to project root dir
 library(tidyverse)
 library(dada2)
 library(ggtree)
@@ -89,6 +89,8 @@ Remove chimeric sequences
 seqtab.nochim <- removeBimeraDenovo(seqtab, method="consensus", multithread=TRUE, verbose=TRUE) %>% 
   write_rds("data/ASVs/seqtab.nochim.rds")
 
+#seqtab.nochim <- read_rds("data/ASVs/seqtab.nochim.rds")
+
 dim(seqtab.nochim)
 ```
 
@@ -104,6 +106,8 @@ taxa <- assignTaxonomy(seqtab.nochim,
                        multithread=TRUE) %>% 
   write_rds("data/ASVs/taxa.rds")
 
+#taxa <- read_rds("data/ASVs/taxa.rds")
+
 tax_df <- taxa %>% 
   as.data.frame() %>% 
   rownames_to_column("ASV")
@@ -115,11 +119,14 @@ taxa_GTDB <- assignTaxonomy(seqtab.nochim,
                        multithread=TRUE,tryRC = TRUE) %>% 
   write_rds("data/ASVs/taxa_GTDB.rds")
 
+#taxa_GTDB <- read_rds("data/ASVs/taxa_GTDB.rds")
+
 tax_GTDB_species <- assignSpecies(seqtab.nochim, "data/reference/GTDB_bac120_arc53_ssu_r207_Species.fa.gz", allowMultiple=TRUE,tryRC = TRUE) %>% 
   data.frame() %>% 
   rownames_to_column("ASV") %>% 
   write_rds("data/ASVs/taxa_GTDB_species.rds")
 
+#tax_GTDB_species <- read_rds("data/ASVs/taxa_GTDB_species.rds")
 
 tax_df_GTDB <- taxa_GTDB %>% 
   as.data.frame() %>% 
@@ -144,6 +151,8 @@ asv_table <- seqtab.nochim %>%
          lineage = str_remove_all(lineage,";[a-z]__NA")) %>% 
   relocate(ASV,lineage, any_of(colnames(tax_df_GTDB))) %>% 
   write_tsv("data/asv_table.tsv")
+
+#asv_table <- read_tsv("data/asv_table.tsv")
 ```
 
 Write out ASV fasta
@@ -270,7 +279,8 @@ cyano_plot_long <- cyano_plot %>%
   ungroup() %>% 
   filter(!is.na(Name), 
          culture != "blank",
-         Name %in% cyano_culture_hclust$Name) 
+         Name %in% cyano_culture_hclust$Name) %>% 
+  write_rds("data/miseq_cyano_plot_long.rds")
 
 asv_heatmap <- cyano_plot_long %>% 
   #filter(abund > 0) %>% 

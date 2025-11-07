@@ -9,7 +9,7 @@ library(mirai)
 library(ggtree)
 
 # which function to prefer in case of conflicting function names
-conflicted::conflicts_prefer(dplyr::select(), dplyr::rename(), dplyr::filter(), dplyr::rename(),base::as.data.frame())
+conflicted::conflicts_prefer(dplyr::select(), dplyr::rename(), dplyr::filter(), dplyr::rename(),base::as.data.frame(), dplyr::desc())
 
 # connection to postgres database
 # pg <- DBI::dbConnect(RPostgres::Postgres(),dbname = "glamr_data", host = "cayman.earth.lsa.umich.edu", port = "5432", user = "glamr_admin", password = "glamr2023")
@@ -53,7 +53,7 @@ make_reads_summary <- in_parallel(function(fastq_path,sample_name){
   return(fastq_df)
 })
 
-# Read in results from all samples using the fuction above and combine in to one table
+# Read in results from all samples using the function above and combine in to one table
 daemons(6) # For faster parallel processing
 read_summary_res <- map2_df(.x = reads$path, 
                             .y = reads$sample_name,
@@ -124,7 +124,7 @@ make_mapping_summary <- in_parallel(function(bam_path,sample_name){
 })
 
 # Read in results for mapping results from all samples
-daemons(16) # for parallel processing
+daemons(36) # for parallel processing
 
 gtdb_mapping_res <- map2(bam_files$path, bam_files$sample_name,make_mapping_summary,.progress = TRUE) %>% list_rbind()
 daemons(0)
@@ -183,7 +183,6 @@ ggExtra::ggMarginal(plt, type = "density",groupColour = TRUE)
 
 
 
-
 ### Taxonomic analysis
 
 #### Genus level
@@ -239,7 +238,7 @@ abund_genus %>%
   mutate(rank = row_number()) %>%
   #filter(rank == 1) %>% # if only want to visualize the most abundant cyano in each sample
   left_join(cyano_genus_abund %>% select(genus, mean, n_samples)) %>% 
-  bind_rows(no_cyano_genus) %>%  # again make sure samples with no cyanos are acconuted for
+  bind_rows(no_cyano_genus) %>%  # again make sure samples with no cyanos are accounted for
   ggplot(aes(reorder(genus,-n_samples), # order genus by the number of samples it is observed in
              samp_w_num , 
              fill = percent_abund)) +
@@ -1046,6 +1045,85 @@ cyano_tree_plain2_horiz_traits + species_source_heatmap_horiz_traits +
 ggsave("results/plasmidsaurus/culture_origin_w_tree_traitsOnly_horiz.pdf",width = 6, height = 2.5, scale =2.5)
 ```
 
+#### Per-base coverage of cyanos
+Used to determine which cultures have to be re-sequenced based on low read depth or not sufficiently covering the width of the gene
+
+```{r}
+bam_files
+
+bam_path <- bam_files$path[182]
+sample_name <- bam_files$sample_name[182]
+
+cyano_pileup <- in_parallel(function(bam_path, sample_name){
+  library(tidyverse)
+  pileup_df <- Rsamtools::pileup(bam_path) %>% 
+    dplyr::filter(str_detect(seqnames,"Cyanobacteria")) %>% 
+    dplyr::group_by(seqnames, pos) %>% 
+    dplyr::summarise(coverage = sum(count),
+              genus_species = stringr::str_remove(seqnames, ".*;")) %>% 
+    group_by(seqnames) %>% 
+    distinct() %>% 
+    dplyr::mutate(total_coverage = sum(coverage),
+           mean_coverage = mean(coverage),
+           median_coverage = median(coverage),
+           covered_bases = sum(coverage > 0), 
+           sample = sample_name)
+  
+  top_covered <- pileup_df %>% 
+    ungroup() %>% 
+    dplyr::select(sample, seqnames, total_coverage,mean_coverage, median_coverage, covered_bases) %>% 
+    dplyr::distinct() %>% 
+    dplyr::slice_max(total_coverage,n = 1,with_ties = FALSE)
+    
+  return(top_covered)
+  
+  # pileup_df %>%
+  #   dplyr::inner_join(top_covered) %>%
+  #   ggplot2::ggplot(aes(pos,genus_species, color = coverage)) +
+  #   ggplot2::geom_point()
+  
+})
+
+
+# Read in results for mapping results from all samples
+daemons(36) # for parallel processing
+
+cyano_pileup_res <- map2(bam_files$path, bam_files$sample_name,cyano_pileup,.progress = TRUE) %>% list_rbind()
+daemons(0)
+
+
+traits_cultures <- c("EO2188","2SB267","2SB326","KKB28","2SB263","2SB264","2SB275","2SB300","2SB303","2SB308","2SB321","2SB324","2WE242",
+                     "2WE394","02WE397","04WE367","04WE368","04WE371","04WE373","09WE377","09WE379","09WE383","09WE386","09WE387",
+                     "09WE389","12WE350","12WE351","14SB282","14SB292","14SB345","14SB352","14SB353","14SB358","EB7","EB10","EB13","EB36",
+                     "EBC157","EO01","EO02","EO05","EO06","EO08","EO32","EO62","ESB332","ESB334","GB107","GB110","GB129","GB227","GB232",
+                     "GB83","GB84","GB842","GB842","GB87","GB93","GB95","KKB10", "KKB15", "KKB29", "KNS38", "KNS44", "KNS5", "KSM37",
+                     "SM19", "SM21", "SM24", "SM25", "SM39", "SM40", "SM50","SM59", "SM61", "SM68", "SM72", "SM79", "SM81", "SM82",
+                     "SS17", "SS277")
+
+cyano_pileup_res_extra <- cyano_pileup_res %>% 
+  unglue::unglue_unnest(sample, "{run=[A-Z,0-9]*}_{samp_num=[0-9]*}_{samp_prefix=(rerun_)?[0-9]*[A-Z,a-z]+-?}{culture_num=\\d+[A-Z,a-z]*_?[0-9]*}",remove = FALSE) %>% # Parse sample names into other separate columns
+  mutate(culture_num = str_remove(culture_num, "_[0-9]+|[a-z,A-Z]"),  # get culture number
+         samp_w_num = str_glue("{culture_num}: {samp_prefix}{culture_num}"), # build sample name and number
+         #samp_num = as.numeric(samp_num),
+         culture_num = as.numeric(culture_num),
+         culture_name = str_glue("{samp_prefix}{culture_num}") %>% str_remove("rerun_"),
+         trait_measured = culture_name %in% traits_cultures,
+         #samp_w_num = fct_reorder(samp_w_num, samp_num),
+  )
+
+
+cyano_pileup_res_extra %>% 
+  ggplot(aes(covered_bases, mean_coverage, color = trait_measured)) + 
+  geom_point() +
+  theme_bw() +
+  geom_vline(xintercept = 1400)
+
+trait_measured_low_qual <- cyano_pileup_res_extra %>% 
+  filter(trait_measured == TRUE, 
+         mean_coverage < 10 | covered_bases < 1400) %>% 
+  select(culture_name)
+
+```
 
 
 
