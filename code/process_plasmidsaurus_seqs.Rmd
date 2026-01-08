@@ -449,6 +449,15 @@ most_abund_cyano_per_sample <- abund_species %>%
   group_by(genus) %>% 
   mutate(genus_obs = n()) 
 
+for_rep_samples <- most_abund_cyano_per_sample %>% 
+  group_by(culture_name) %>% 
+  arrange(desc(mapped)) %>% 
+  mutate(sample_rank_per_culture = row_number())
+
+rep_samples <- for_rep_samples %>% 
+  filter(sample_rank_per_culture == 1) %>% 
+  select(sample, culture_name)
+
 species_obs_count <- most_abund_cyano_per_sample %>% 
   group_by(species) %>% 
   summarise(n_sample_obs = n()) %>% 
@@ -457,6 +466,7 @@ species_obs_count <- most_abund_cyano_per_sample %>%
 
 most_abund_cyano_per_sample %>%   
   left_join(species_obs_count) %>% 
+  filter(sample %in% rep_samples$sample) %>% # only include the best seq. sample per culture
   ggplot(aes(reorder(species,-n_sample_obs), reorder(samp_w_num, n_sample_obs), fill = percent_abund)) +
   geom_tile() +
   theme_bw() +
@@ -487,6 +497,7 @@ abund_genus %>%
   arrange(desc(percent_abund)) %>% 
   mutate(rank = row_number()) %>%
   filter((type == "Cyano.") | (type == "Non-cyanobacteria" & rank < 5)) %>% 
+  filter(sample %in% rep_samples$sample) %>% # only include the best seq. sample per culture
   #ungroup() %>% 
   #mutate(samp_w_num = ) %>% 
   ggplot(aes(fct_relevel(genus,mean_genus_abund$genus), samp_w_num, samp_num, fill = percent_abund)) +
@@ -524,9 +535,11 @@ all_cyanos_plt_data <- abund_genus %>%
   full_join(total_cyano_abund) %>% 
   arrange(desc(samp_num)) %>% 
   mutate(row_number = row_number()) %>% 
+  filter(sample %in% rep_samples$sample) %>% # only include the best seq. sample per culture
   write_tsv("results/plasmidsaurus/all_cyano_genus_abundance.tsv")
 
 all_cyanos_plt_data %>% 
+  filter(sample %in% rep_samples$sample) %>% # only include the best seq. sample per culture
   ggplot(aes(fct_relevel(genus,c(mean_genus_abund$genus,"Total cyano abund")), fct_rev(fct_reorder(samp_w_num, row_number)), fill = percent_abund)) +
   geom_tile() +
   theme_bw() +
@@ -542,6 +555,7 @@ ggsave("results/plasmidsaurus/plasmidsaurus1_cyanos.png",width = 5, height = 12,
 
 # Make a wide format table 
 wide_genus_abund <- all_cyanos_plt_data %>% 
+  filter(sample %in% rep_samples$sample) %>% # only include the best seq. sample per culture
   ungroup() %>% 
   select(genus, percent_abund,sample,samp_num,samp_w_num) %>% 
   pivot_wider(names_from = genus, values_from = percent_abund) %>% 
@@ -611,6 +625,7 @@ subset to cyanos only
 str_replace(mapped_refs$genome, "_([0-9])$", ".\\1")[gtdb_tree$tip.label]
 
 mapped_refs_for_tree <- mapped_refs_filt %>% 
+  filter(sample %in% rep_samples$sample) %>% # only include the best seq. sample per culture
   mutate(genome_tree_name = str_replace(genome, "_([0-9])$", ".\\1")) %>% 
   filter(genome_tree_name %in% gtdb_tree$tip.label,
          species %in% cyano_species_abund$species,
@@ -641,6 +656,9 @@ tree_of_observed_cyanos$tip.label <- tree_of_observed_cyanos_info %>%
 ##### Tree on top of culture tiles
 ```{r}
 # Read in data from previous Illumina MiSeq run (~96 cultures, run in 2023)
+
+cyano_plot_long <- read_rds("data/miseq_cyano_plot_long.rds")
+
 miseq_data_for_merge <- cyano_plot_long %>% 
   group_by(Name) %>% 
   filter(!is.na(Species)) %>% 
@@ -663,7 +681,7 @@ miseq_data_for_merge <- cyano_plot_long %>%
 # Get names of genomes in the tree
 gtdb_tips <- gtdb_tree$tip.label %>% data.frame()
 
-# Don't inclue cultues that are only picocyanobacteria
+# Don't include cultures that are only picocyanobacteria
 picos_to_remove <- c("Vulcanococcus_limneticus","NIES-981_sp018399015","LMEP-10873_sp005110395")
 
 # Create tree plot - rotated so tips are on x-axis (bottom)
@@ -691,6 +709,7 @@ phylo_order_df <- phylo_order %>%
 
 # Create abundance heatmap with species on x-axis matching tree
 (species_abund_heatmap <- most_abund_cyano_per_sample %>%
+  filter(sample %in% rep_samples$sample) %>% # only include the best seq. sample per culture
   left_join(gtdb_genomes_to_species %>% select(species, genome_tree_name = "genome") %>% mutate(species = str_replace(species, " ","_"))) %>% 
   filter(species != "non_cyano",
          genome_tree_name %in% phylo_order) %>% 
@@ -733,6 +752,7 @@ traits_cultures <- c("EO2188","2SB267","2SB326","KKB28","2SB263","2SB264","2SB27
 
 # Prepare data for figure
 species_source_heatmap_df <- most_abund_cyano_per_sample %>% 
+  filter(sample %in% rep_samples$sample) %>% # only include the best seq. sample per culture
     left_join(gtdb_genomes_to_species %>% select(species, genome_tree_name = "genome") %>% mutate(species = str_replace(species, " ","_"))) %>% 
   filter(species != "non_cyano",
           genome_tree_name %in% phylo_order) %>% 
@@ -984,7 +1004,7 @@ ggsave("results/plasmidsaurus/culture_origin_w_GenusTree_horiz.pdf",width = 10, 
   )
 )
 
-
+1
 # Combine using patchwork with tree on top
 library(patchwork)
 cyano_tree_plain2_vert_genus / genus_source_heatmap_vert + 
@@ -1044,6 +1064,71 @@ cyano_tree_plain2_horiz_traits + species_source_heatmap_horiz_traits +
 
 ggsave("results/plasmidsaurus/culture_origin_w_tree_traitsOnly_horiz.pdf",width = 6, height = 2.5, scale =2.5)
 ```
+
+#### Run KHJQFP only [final trait cultures]
+
+
+```{r}
+
+run_KHJQFP <- most_abund_cyano_per_sample %>% 
+  filter(sample %in% rep_samples$sample, # only include the best seq. sample per culture
+         run == "KHJQFP") %>% 
+    left_join(gtdb_genomes_to_species %>% select(species, genome_tree_name = "genome") %>% mutate(species = str_replace(species, " ","_"))) %>% 
+  filter(species != "non_cyano",
+          genome_tree_name %in% phylo_order) %>% 
+  left_join(species_obs_count) %>% 
+    mutate(lake = case_when(str_detect(samp_prefix, "WE") ~ "Lake Erie",
+                            str_detect(samp_w_num, "O4E373") ~ "Lake Erie",
+                            str_detect(samp_prefix, "SB") ~ "Saginaw Bay",
+                            str_detect(samp_prefix, "SS|SM") ~ "Lake Superior",
+                            str_detect(samp_prefix, "GB") ~ "Lake Michigan",
+                            str_detect(samp_prefix, "EO|EB|EXX|EO") ~ "Sandusky Bay",
+                            str_detect(samp_prefix, "VIC|K") ~ "Lake Victoria",
+                            .default = "Other"
+                            )) %>%
+    bind_rows(miseq_data_for_merge) %>% 
+  left_join(phylo_order_df) %>% 
+  left_join(progress_data %>% 
+              filter(!is.na(culture_num)) %>%  
+              select(culture_num, traits = "Trait Data Available") %>% 
+              distinct()) %>% 
+  filter(!species %in% picos_to_remove) %>% 
+  mutate(traits = culture_name %in% traits_cultures)
+
+
+
+(run_KHJQFP_species_source_heatmap_horiz <- run_KHJQFP %>% 
+    filter(run == "KHJQFP") %>% 
+    ggplot(aes(
+     y = reorder(species, plot_order),  
+     x = reorder(culture_name, -plot_order),  
+     fill = lake
+    )) +
+    geom_tile(color = "grey80") +
+    geom_point(data = . %>% filter(traits == TRUE), aes(shape = traits)) +
+    # Added hjust=0 and nudging to position labels correctly above tiles
+    geom_text(aes(label = culture_name), angle = 90, size = 2, hjust = 0, nudge_y = 0.5) + 
+    theme_bw() +
+    scale_x_discrete(guide = guide_axis(angle = -35)) +
+    scale_fill_manual(values = c("#84a379", "#cc6060","#ebb267", "#8854ab","#7AADE6","#d9d773")) +
+    labs(y = NULL, x = "Cultures", fill = "Source", shape = "Traits\nMeasured") +
+    # CRITICAL CHANGES BELOW:
+    coord_cartesian(clip = "off") + # Prevents labels from being cut at the edge
+    theme(
+        axis.text.x = element_blank(), 
+        axis.ticks.x = element_blank(),
+        panel.grid.major.x = element_blank(),
+        panel.grid.major.y = element_line(size = .1, color = "black"),
+        # Increase plot margins (Top, Right, Bottom, Left) to make room for text
+        plot.margin = margin(t = 50, r = 10, b = 10, l = 10, unit = "pt") 
+    ) 
+)
+
+ggsave("results/plasmidsaurus/KHJQFP_heatmap_cleaned_horizontal.pdf",width = 6, height = 6, scale =1.5)
+
+```
+
+
 
 #### Per-base coverage of cyanos
 Used to determine which cultures have to be re-sequenced based on low read depth or not sufficiently covering the width of the gene
