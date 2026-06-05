@@ -772,7 +772,7 @@ species_source_heatmap_df <- most_abund_cyano_per_sample %>%
               filter(!is.na(culture_num)) %>%  
               select(culture_num, traits = "Trait Data Available") %>% 
               distinct()) %>% 
-  filter(lake != "Lake Victoria",
+  filter(#lake != "Lake Victoria",
          !species %in% picos_to_remove) %>% 
   mutate(traits = culture_name %in% traits_cultures)
   
