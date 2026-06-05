@@ -1,0 +1,271 @@
+---
+title: "R Notebook"
+output: html_notebook
+---
+
+```{r setup}
+library(tidyverse)
+library(mirai)
+library(here)
+library(DECIPHER)
+
+knitr::opts_knit$set(root.dir = here("~/projects/2023_dolicho_litchman/"))
+conflicted::conflicts_prefer(dplyr::select(), dplyr::rename(), dplyr::filter(), base::as.factor())
+
+set.seed(2026)
+```
+
+
+## abundances
+```{r}
+savont_abund_paths <- Sys.glob("data/savont/*/classifications/species_abundance.tsv") %>% 
+  data.frame(path = .) %>% 
+  unglue::unglue_unnest(path, "data/savont/{run}_{samp_num}_{sample}/classifications/species_abundance.tsv",remove = FALSE) %>% 
+  mutate(unique_sample = str_glue("{run}_{samp_num}_{sample}"))
+
+read_savont <- function(x){readr::read_tsv(x,show_col_types = FALSE) |> dplyr::mutate(path = x)}
+
+daemons(24)
+savont_mirai <- mirai_map(savont_abund_paths$path, read_savont)
+
+#savont_mirai[.progress]
+#daemons(0)
+
+savont_abund <- savont_mirai[] %>%
+  list_rbind() %>% 
+  left_join(savont_abund_paths %>% select(path, run,samp_num,sample,unique_sample)) %>% select(-path)
+```
+
+## ASV taxonomy
+```{r}
+savont_asv_tax_paths <- Sys.glob("data/savont/*/classifications/savont_classify*.log") %>% 
+  data.frame(path = .) %>% 
+  unglue::unglue_unnest(path, "data/savont/{run}_{samp_num}_{sample}/classifications/savont_classify{date}.log",remove = FALSE) %>% 
+  mutate(fs::file_info(path)) %>% 
+  mutate(unique_sample = str_glue("{run}_{samp_num}_{sample}"))
+
+
+parse_savont_classifications <- function(log_file_path) {
+  # Read the log file line by line
+  lines <- base::readLines(con = log_file_path, warn = FALSE)
+  
+  # Filter only the lines that contain the final classification output
+  class_lines <- lines[base::grepl(pattern = "Classified ASV", x = lines)]
+  
+  # Define the regular expression pattern
+  pattern <- "Classified ASV ([^:]+): tax_id_acc=([^,]+), tax_id_tax=([^,]+), species=([^,]+), genus\\s*=([^,]+), abundance=([0-9.]+)"
+  
+  # Execute the regex search
+  matches <- base::regmatches(x = class_lines, m = base::regexec(pattern = pattern, text = class_lines))
+  
+  # Convert the list of regex matches into a data frame
+  parsed_data <- base::lapply(X = matches, FUN = function(x) {
+    if (base::length(x) == 7L) { 
+      base::data.frame(
+        ASV = base::trimws(x[2L]),
+        tax_id_acc = base::trimws(x[3L]),
+        tax_id_tax = base::trimws(x[4L]),
+        species = base::trimws(x[5L]),
+        genus = base::trimws(x[6L]),
+        abundance = base::as.numeric(x[7L]),
+        stringsAsFactors = FALSE
+      )
+    }
+  })
+  
+  # Bind the list of rows into a single table
+  results_df <- base::do.call(what = base::rbind, args = parsed_data) |>
+    dplyr::mutate(path = log_file_path)
+  
+  base::return(results_df)
+}
+
+daemons(24)
+savont_ASV_tax_mirai <- mirai_map(savont_asv_tax_paths$path, parse_savont_classifications)
+
+savont_ASV_tax_mirai[.progress]
+daemons(0)
+
+savont_ASV_tax <- savont_ASV_tax_mirai[] %>%
+  list_rbind() %>% 
+  left_join(savont_asv_tax_paths %>% select(path, run,samp_num,sample,unique_sample)) %>% select(-path) %>% 
+  mutate(asv_id = str_glue("{ASV}__{unique_sample}"))
+```
+
+## ASVs
+```{r}
+savont_asv_paths <- Sys.glob("data/savont/*/final_asvs.fasta") %>% 
+  data.frame(path = .) %>% 
+  unglue::unglue_unnest(path, "data/savont/{run}_{samp_num}_{sample}/final_asvs.fasta",remove = FALSE) %>% 
+  mutate(unique_sample = str_glue("{run}_{samp_num}_{sample}"))
+
+read_fasta <- function(x){readr::read_tsv(x,show_col_types = FALSE) |> dplyr::mutate(path = x)}
+
+asv_fasta_df <- function(path){
+  Biostrings::readDNAStringSet(path) |> 
+    data.frame(seq = _) |> 
+    tibble::rownames_to_column("header") |> 
+    dplyr::mutate(path = path)
+}
+
+daemons(24)
+savont_asvs_mirai <- mirai_map(savont_asv_paths$path, asv_fasta_df)
+
+savont_asvs_mirai[.progress]
+daemons(0)
+
+savont_asvs <- do.call(c, savont_asvs_mirai[])
+
+savont_asvs <- savont_asvs_mirai[] %>% 
+  list_rbind() %>% 
+  left_join(savont_asv_paths %>% select(path, run,samp_num,sample,unique_sample)) %>% select(-path) %>% 
+  unglue::unglue_unnest(header, "final_consensus_{asv_num}_depth_{depth} debug_id:{debug_id} chimera_score:{chimera_score} unambiguous_read_assignments:{unambiguous_read_assignments} ambig_read_assignments:{ambig_read_assignments} num_align_leq_10_mismatches:{num_align_leq_10_mismatches}",remove = FALSE) %>% 
+  mutate(asv_id = str_glue("ASV_{asv_num}__{unique_sample}"))
+
+savont_asvs_bs <- Biostrings::DNAStringSet(savont_asvs$seq) %>% `names<-`(savont_asvs$asv_id)
+
+
+clusters <- Clusterize(savont_asvs_bs, cutoff = 0, processors = NULL,)
+
+clusters_extra <- clusters %>% rownames_to_column("asv_id")
+
+rep_seqs <- savont_asvs_bs[!duplicated(clusters$cluster)]
+
+oriented_seqs <- OrientNucleotides(rep_seqs, processors = NULL)
+
+aligned_seqs <- AlignSeqs(oriented_seqs, processors = NULL)
+
+tree <- DECIPHER::Treeline(myXStringSet = aligned_seqs, method = "NJ", processors = NULL)
+
+tree %>% DECIPHER::WriteDendrogram("data/savont/asv_tree.nwk",quote = "")
+
+phylo_tree <- read.tree("data/savont/asv_tree.nwk")
+
+cyano_asvs <- savont_ASV_tax %>% 
+  filter(genus %in% c("Microcystis PCC-7914", "Dolichospermum", "Planktothrix NIVA-CYA 15", "Cyanobium PCC-6307", "Aphanizomenon MDT14a", "Dolichospermum NIES41", "Pseudanabaena PCC-7429", "Anabaena"),
+         asv_id %in% names(rep_seqs))
+
+cyano_tree <- keep.tip(phylo_tree, cyano_asvs$asv_id)
+
+ggtree(cyano_tree, aes(color = genus)) %<+% (savont_ASV_tax %>% relocate(asv_id) %>% mutate(cyano = genus %in% c("Microcystis", "Dolichospermum")))
+```
+
+```{r}
+# 1. Save your ggtree plot to an object
+p <- ggtree(cyano_tree, aes(color = genus)) %<+% 
+  (savont_ASV_tax %>% relocate(asv_id) %>% mutate(cyano = genus %in% c("Microcystis PCC-7914", "Dolichospermum", "Planktothrix NIVA-CYA 15", "Cyanobium PCC-6307", "Aphanizomenon MDT14a")))
+
+# 2. Extract the data frame, filter for tips, and sort by the y-coordinate
+visual_tip_order <- p$data %>%
+  filter(isTip == TRUE) %>%
+  arrange(desc(y)) %>% # desc(y) ensures the top-most tip on the plot is first
+  pull(label)
+
+# 3. View your ordered ASV IDs
+print(visual_tip_order)
+
+BrowseSeqs(aligned_seqs[visual_tip_order])
+
+
+aligned_seqs[visual_tip_order]
+```
+
+
+```{r}
+
+tip_clusters <- p$data %>%
+  filter(isTip == TRUE) %>%
+  arrange(desc(y)) %>% 
+  rename(asv_id = "label") %>% 
+  left_join(clusters_extra) %>% 
+  mutate(order = row_number())
+
+asv_abund_for_plot <- savont_ASV_tax %>% 
+  left_join(clusters_extra) %>% 
+  left_join(tip_clusters %>% select(cluster, order)) %>% 
+  filter(cluster %in% tip_clusters$cluster) %>% 
+  group_by(sample) %>% 
+  mutate(mean_order = mean(order))
+  
+  
+
+asv_abund_for_plot %>% 
+  # filter(asv_id %in% cyano_asvs$asv_id,
+  #        asv_id %in% cyano_tree$tip.label) %>% 
+  ggplot(aes(reorder(sample,-mean_order),factor(cluster, levels = tip_clusters$cluster, ordered = TRUE),fill = genus)) + 
+  geom_tile()
+  
+```
+
+
+
+```{r}
+savont2 <- Sys.glob("~/geomicro_home/projects/2023_dolicho_litchman/data/savont/*/species_abundance.tsv") 
+
+
+savont_abund_paths <- Sys.glob("data/savont/*/species_abundance.tsv") %>% 
+  data.frame(path = .) %>% 
+  unglue::unglue_unnest(path, "data/savont/{run}_{samp_num}_{sample}/species_abundance.tsv",remove = FALSE) %>% 
+  mutate(unique_sample = str_glue("{run}_{samp_num}_{sample}"))
+
+read_savont <- function(x) {
+  readr::read_tsv(
+    x,
+    col_types = readr::cols(.default = "c"),
+    show_col_types = FALSE
+  ) |> 
+    dplyr::mutate(path = x)
+}
+
+daemons(24)
+savont_mirai <- mirai_map(savont_abund_paths$path, read_savont)
+
+savont_mirai[.progress]
+daemons(0)
+
+savont_abund <- savont_mirai[] %>%
+  list_rbind() %>% 
+  left_join(savont_abund_paths %>% select(path, run,samp_num,sample,unique_sample)) %>% select(-path)
+
+```
+
+
+```{r}
+savont_merged_tax <- read_tsv("~/geomicro_home/projects/2023_dolicho_litchman/data/savont_merged_noTrim/merged_asv_taxonomy.tsv")
+
+savont_merged_abund <- read_tsv("~/geomicro_home/projects/2023_dolicho_litchman/data/savont_merged_noTrim/merged_feature_table.tsv",skip = 1)
+
+savont_merged_counts <- read_tsv("~/geomicro_home/projects/2023_dolicho_litchman/data/savont_merged_noTrim/merged_taxon_counts.tsv")
+```
+
+```{r}
+
+rep_seqs <- Biostrings::readDNAStringSet("~/geomicro_home/projects/2023_dolicho_litchman/data/savont_merged_noTrim/merged_rep_seqs.fasta")
+
+clusters <- Clusterize(rep_seqs, cutoff = 0.01, processors = NULL,)
+
+oriented_seqs <- OrientNucleotides(rep_seqs, processors = NULL)
+
+aligned_seqs <- AlignSeqs(oriented_seqs, processors = NULL)
+
+tree <- DECIPHER::Treeline(myXStringSet = aligned_seqs, method = "NJ", processors = NULL)
+
+tree %>% DECIPHER::WriteDendrogram("~/geomicro_home/projects/2023_dolicho_litchman/data/savont_merged_noTrim/asv_tree.nwk",quote = "")
+
+phylo_tree <- read.tree("~/geomicro_home/projects/2023_dolicho_litchman/data/savont_merged_noTrim/asv_tree.nwk")
+
+cyano_asvs <- savont_merged_tax %>% 
+  separate_wider_delim(Taxon, delim = ";",names = c("kingdom","phylum","class","order","family","genus","species")) %>% 
+  filter(phylum == "Cyanobacteriota") %>% 
+  left_join(clusters %>% rownames_to_column("Feature ID")) %>% 
+  group_by(cluster) %>% 
+  slice_head(n = 1)
+
+cyano_tree <- ape::keep.tip(phylo_tree, cyano_asvs$`Feature ID`)
+
+ggtree(cyano_tree, aes(color = genus)) %<+% (cyano_asvs %>% relocate(`Feature ID`) %>% mutate(cyano = genus %in% c("Microcystis", "Dolichospermum"))) 
+```
+
+
+
+
