@@ -158,3 +158,184 @@ rule cluster_plasmidsaurus_w_refs:
             -c 0.8 \
             --threads {resources.cpus}
         """
+
+
+rule run_savont:
+    input: 
+        expand("data/savont/{sample_id}/genus_abundance.tsv", sample_id = glob_wildcards("data/plasmidsaurus/{sample}.fastq").sample)
+        #expand("data/savont/{sample_id}/sintax", sample_id = glob_wildcards("data/plasmidsaurus/{sample}.fastq").sample)
+
+
+# Run porechop on raw reads
+rule porechop:
+    input:
+        "data/plasmidsaurus/{sample_id}.fastq"
+    output:
+        temp("data/porechop/{sample_id}.fastq")
+    resources: cpus=2, mem_mb=16000, time_min=120
+    log:
+        "logs/porechop/{sample_id}.log"
+    conda:
+        "code/porechop.yaml"
+    shell:
+        """
+        porechop -i {input} -o {output} -t {resources.cpus} 2>&1 | tee {log}
+        """
+
+# Run cutadapt to trim primers
+rule cutadapt:
+    input:
+        "data/porechop/{sample_id}.fastq"
+    output:
+        "data/cutadapt/{sample_id}.fastq"
+    params:
+        primer="AGAGTTTGATCMTGGCTCAG...AAGTCGTAACAAGGTAACCG",
+        error_rate=0.1
+    resources: cpus=2, mem_mb=16000, time_min=120
+    log:
+        "logs/cutadapt/{sample_id}.log"
+    conda:
+        "code/cutadapt.yaml"
+    shell:
+        """
+        cutadapt -g '{params.primer}' \
+            --rc \
+            {input} \
+            -j {resources.cpus} \
+            --discard-untrimmed \
+            -e {params.error_rate} \
+            -o {output} \
+            2>&1 | tee {log}
+        """
+
+rule savont_asv:
+    input:
+        fastq = "data/cutadapt/{sample_id}.fastq"
+    output:
+        asvs = "data/savont/{sample_id}/final_asvs.fasta"
+    params: 
+        outdir = "data/savont/{sample_id}"
+    resources: 
+        cpus=8, 
+        mem_mb=16000, 
+        time_min=120 
+    conda: 
+        "code/savont.yaml"
+    shell:
+        """
+        if [ ! -s "{input.fastq}" ]; then
+            echo "WARNING: Input file {input.fastq} is empty. Creating empty output directory and skipping." >&2
+            mkdir -p "{params.outdir}"
+            exit 0
+        fi
+
+        savont asv \
+            {input.fastq} \
+            -o {params.outdir} \
+            -t {resources.cpus}
+        """
+
+rule savont_classify:
+    input:
+        asvs = "data/savont/{sample_id}/final_asvs.fasta"
+    output:
+        classifications = directory("data/savont/{sample_id}/genus_abundance.tsv")
+    params: 
+        silva_db = "data/reference/savont/silva-138.2",
+        outdir = "data/savont/{sample_id}"
+    resources: 
+        cpus=8, 
+        mem_mb=16000, 
+        time_min=120 
+    conda: 
+        "code/savont.yaml"
+    shell:
+        """
+        savont classify \
+            -i {params.outdir} \
+            -d {params.silva_db} \
+            -t {resources.cpus}
+
+            #-o {output.classifications} \
+        """
+
+
+rule run_savont_noTrim:
+    input: 
+        expand("data/savont_no-trim/{sample_id}/genus_abundance.tsv", sample_id = glob_wildcards("data/plasmidsaurus/{sample}.fastq").sample)
+
+rule savont_noTrim:
+    input:
+        fastq = "data/porechop/{sample_id}.fastq"
+    output:
+        asvs = "data/savont_no-trim/{sample_id}/final_asvs.fasta"
+    params: 
+        outdir = "data/savont_no-trim/{sample_id}"
+    resources: 
+        cpus=8, 
+        mem_mb=16000, 
+        time_min=120 
+    conda: 
+        "code/savont.yaml"
+    shell:
+        """
+        if [ ! -s "{input.fastq}" ]; then
+            echo "WARNING: Input file {input.fastq} is empty. Creating empty output directory and skipping." >&2
+            mkdir -p "{params.outdir}"
+            exit 0
+        fi
+
+        savont asv \
+            {input.fastq} \
+            -o {params.outdir} \
+            -t {resources.cpus}
+        """
+
+rule savont_classify_noTrim:
+    input:
+        asvs = "data/savont_no-trim/{sample_id}/final_asvs.fasta"
+    output:
+        classifications = directory("data/savont_no-trim/{sample_id}/genus_abundance.tsv")
+    params: 
+        silva_db = "data/reference/savont/silva-138.2",
+        outdir = "data/savont_no-trim/{sample_id}"
+    resources: 
+        cpus=8, 
+        mem_mb=16000, 
+        time_min=120 
+    conda: 
+        "code/savont.yaml"
+    shell:
+        """
+        savont classify \
+            -i {params.outdir} \
+            -d {params.silva_db} \
+            -t {resources.cpus}
+
+            #-o {output.classifications} \
+        """
+
+
+# rule savont_sintax:
+#     input:
+#         outdir = "data/savont/{sample_id}/asv"
+#     output:
+#         classifications = directory("data/savont/{sample_id}/sintax")
+#     params: 
+#         silva_db = "data/reference/savont/silva-138.2"
+#     resources: 
+#         cpus=8, 
+#         mem_mb=16000, 
+#         time_min=120 
+#     conda: 
+#         "code/savont.yaml"
+#     shell:
+#         """
+#         savont sintax \
+#             -i {input.outdir} \
+#             -d {params.silva_db} \
+#             -t {resources.cpus}
+
+#             #-o {output.classifications} \
+#         """
+

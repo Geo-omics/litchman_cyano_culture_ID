@@ -1,0 +1,7 @@
+name: savont
+channels:
+  - bioconda
+  - conda-forge
+  - nodefaults
+dependencies:
+  - savont=0.5.0

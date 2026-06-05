@@ -1,0 +1,7 @@
+name: porechop
+channels:
+  - bioconda
+  - conda-forge
+  - nodefaults
+dependencies:
+  - cutadapt=5.2
