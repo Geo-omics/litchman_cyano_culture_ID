@@ -1,0 +1,140 @@
+---
+title: "R Notebook"
+output: html_notebook
+---
+
+```{r setup, include=FALSE}
+knitr::opts_knit$set(root.dir = here::here("/geomicro/home/maxkluge/2022_erie_16S_timeseries"))
+library(tidyverse)
+library(dada2)
+# Set preferred functions for common conflicts
+conflicted::conflicts_prefer(dplyr::select(), dplyr::rename(), dplyr::filter(), dplyr::lag(), base::as.data.frame, readr::as.col_spec())
+```
+
+This notebook processes 16S sequencing from Sandusky Bay. 
+Additional metadata available from the study authors on GitHub: https://github.com/ryansw22/SanduskyBayRegimeShift/blob/main/16-22_All_SBEnviroment.csv
+
+```{r}
+# find raw reads and make a column saying where to link them and what to call the links
+set_108_reads <- Sys.glob("/geomicro/data2/kiledal/GLAMR/data/projects/set_108/amplicons/*/reads/*.fastq.gz") %>% 
+  tibble(path = .) %>% 
+  unglue::unglue_unnest(path,"/geomicro/data2/kiledal/GLAMR/data/projects/set_108/amplicons/{sample}/reads/raw_{read_direction}_reads.fastq.gz",remove = FALSE) %>% 
+  mutate(max_path = str_glue("/geomicro/home/maxkluge/2025_max_cyano_16S/data/sandusky_bay/raw_reads/{sample}_{read_direction}.fastq.gz"))
+
+# make a folder to link the reads into
+set_108_reads$max_path %>% dirname() %>% unique() %>% fs::dir_create()
+
+# Link the reads from GLAMR in the project directory
+fs::file_copy(set_108_reads$path, set_108_reads$max_path)
+
+set_108_reads_wide <- set_108_reads %>% 
+  dplyr::select(-path) %>% 
+  pivot_wider(values_from = max_path, names_from = read_direction) %>% 
+  mutate(fwd_filt = str_glue("/geomicro/home/maxkluge/2022_erie_16S_timeseries/data/sandusky_bay/qcd_reads/{sample}_fwd.fastq.gz"),
+         rev_filt = str_glue("/geomicro/home/maxkluge/2022_erie_16S_timeseries/data/sandusky_bay/qcd_reads/{sample}_rev.fastq.gz"),)
+
+```
+
+```{r}
+## DADA2 seqeunce processing
+### QC
+
+#Plot the read quality
+plotQualityProfile(set_108_reads_wide$fwd[1:2])
+
+plotQualityProfile(set_108_reads_wide$rev[1:2])
+```
+Filter and trim reads
+```{r}
+filtFs <- set_108_reads_wide$fwd_filt %>% `names<-`(set_108_reads_wide$sample)
+filtRs <- set_108_reads_wide$rev_filt %>% `names<-`(set_108_reads_wide$sample)
+
+out <- filterAndTrim(set_108_reads_wide$fwd, filtFs, set_108_reads_wide$rev, filtRs, truncLen=c(280,220),
+              maxN=0, maxEE=c(2,2), truncQ=2, rm.phix=TRUE,
+              compress=TRUE, multithread=TRUE)
+```
+
+### Error correction
+Learn the errror rates
+```{r}
+errF <- learnErrors(filtFs, multithread=TRUE)
+errR <- learnErrors(filtRs, multithread=TRUE)
+
+plotErrors(errF, nominalQ=TRUE)
+```
+Error correct the reads
+```{r}
+dadaFs <- dada(filtFs, err=errF, multithread=TRUE)
+dadaRs <- dada(filtRs, err=errR, multithread=TRUE)
+```
+
+Merged paired ends
+```{r}
+mergers <- mergePairs(dadaFs, filtFs, dadaRs, filtRs, verbose=TRUE)
+```
+
+```{r}
+seqtab <- makeSequenceTable(mergers)
+dim(seqtab)
+```
+
+```{r}
+# Inspect distribution of sequence lengths
+table(nchar(getSequences(seqtab)))
+```
+
+Remove chimeric sequences
+```{r}
+seqtab.nochim <- removeBimeraDenovo(seqtab, method="consensus", multithread=TRUE, verbose=TRUE) %>% 
+  write_rds("/geomicro/home/maxkluge/2025_max_cyano_16S/data/sandusky/sandusky_seqtab.nochim.rds")
+
+seqtab.nochim <- read_rds("/geomicro/home/maxkluge/2025_max_cyano_16S/data/sandusky_bay/sandusky_seqtab.nochim.rds")
+
+dim(seqtab.nochim)
+```
+
+```{r}
+sum(seqtab.nochim)/sum(seqtab)
+```
+
+### Taxonomy assignment
+Assign taxonomy to ASV sequences
+```{r}
+taxa <- assignTaxonomy(seqtab.nochim, 
+                       "/geomicro/home/diazn/culture_checks/data/references/silva_nr99_v138.1_train_set.fa.gz", # SILVA referene database
+                       multithread=TRUE) %>% 
+  write_rds("/geomicro/home/maxkluge/2025_max_cyano_16S/data/sandusky_bay/taxa.rds")
+
+taxa <- read_rds("/geomicro/home/maxkluge/2025_max_cyano_16S/data/sandusky_bay/taxa.rds")
+
+tax_df <- taxa %>% 
+  as.data.frame() %>% 
+  rownames_to_column("ASV")
+```
+Assign taxonomy to ASV sequences using GTDB reference database
+```{r}
+taxa_GTDB <- assignTaxonomy(seqtab.nochim, 
+                       "/geomicro/data2/kiledal/projects/2023_dolicho_litchman/data/reference/GTDB_bac120_arc53_ssu_r207_fullTaxo.fa.gz", # SILVA referene database
+                       multithread=TRUE,tryRC = TRUE) %>% 
+  write_rds("/geomicro/home/maxkluge/2025_max_cyano_16S/data/sandusky_bay/gtdb_taxa.rds")
+
+#taxa_GTDB <- read_rds("/geomicro/home/maxkluge/2025_max_cyano_16S/data/sandusky_bay/gtdb_taxa.rds")
+
+tax_GTDB_species <- assignSpecies(seqtab.nochim, "data/reference/GTDB_bac120_arc53_ssu_r207_Species.fa.gz", allowMultiple=TRUE,tryRC = TRUE) %>% 
+  data.frame() %>% 
+  rownames_to_column("ASV") %>% 
+  write_rds("/geomicro/home/maxkluge/2025_max_cyano_16S/data/sandusky_bay/taxa_GTDB_species.rds")
+
+#tax_GTDB_species <- read_rds("data/ASVs/taxa_GTDB_species.rds")
+
+tax_df_GTDB <- taxa_GTDB %>% 
+  as.data.frame() %>% 
+  rownames_to_column("ASV")
+
+# If you want to use the exact sequence match species IDs
+# tax_df_GTDB <- tax_df_GTDB %>% 
+#   select(-c(Genus, Species)) %>% 
+#   left_join(tax_GTDB_species)
+
+```
+
