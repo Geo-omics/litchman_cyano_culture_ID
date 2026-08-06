@@ -231,9 +231,15 @@ savont_abund <- savont_mirai[] %>%
 
 
 ```{r}
-savont_merged_tax <- read_tsv("~/geomicro_home/projects/2023_dolicho_litchman/data/savont_merged_noTrim/merged_asv_taxonomy.tsv")
+savont_merged_tax <- read_tsv("~/geomicro_home/projects/2023_dolicho_litchman/data/savont_merged_noTrim/merged_asv_taxonomy.tsv") %>% 
+  janitor::clean_names() %>% 
+  tidyr::separate(taxon, # from the reference read name and taxonomy, break this out into columns for each tax level
+                    into = c("kingdom", "phylum", "class", "order", "family","genus","species"),
+                    sep = ";",remove = FALSE) %>% 
+  rename(ASV = "feature_id")
 
-savont_merged_abund <- read_tsv("~/geomicro_home/projects/2023_dolicho_litchman/data/savont_merged_noTrim/merged_feature_table.tsv",skip = 1)
+savont_merged_abund <- read_tsv("~/geomicro_home/projects/2023_dolicho_litchman/data/savont_merged_noTrim/merged_feature_table.tsv",skip = 1) %>% 
+  rename(ASV = "#OTU ID")
 
 savont_merged_counts <- read_tsv("~/geomicro_home/projects/2023_dolicho_litchman/data/savont_merged_noTrim/merged_taxon_counts.tsv")
 ```
@@ -255,16 +261,80 @@ tree %>% DECIPHER::WriteDendrogram("~/geomicro_home/projects/2023_dolicho_litchm
 phylo_tree <- read.tree("~/geomicro_home/projects/2023_dolicho_litchman/data/savont_merged_noTrim/asv_tree.nwk")
 
 cyano_asvs <- savont_merged_tax %>% 
-  separate_wider_delim(Taxon, delim = ";",names = c("kingdom","phylum","class","order","family","genus","species")) %>% 
   filter(phylum == "Cyanobacteriota") %>% 
-  left_join(clusters %>% rownames_to_column("Feature ID")) %>% 
+  left_join(clusters %>% rownames_to_column("ASV")) %>% 
   group_by(cluster) %>% 
   slice_head(n = 1)
 
-cyano_tree <- ape::keep.tip(phylo_tree, cyano_asvs$`Feature ID`)
+cyano_tree <- ape::keep.tip(phylo_tree, cyano_asvs$ASV)
 
-ggtree(cyano_tree, aes(color = genus)) %<+% (cyano_asvs %>% relocate(`Feature ID`) %>% mutate(cyano = genus %in% c("Microcystis", "Dolichospermum"))) 
+(cyano_ggtree <- ggtree(cyano_tree, aes(color = genus)) %<+% 
+  (cyano_asvs %>% relocate(ASV) %>% 
+     mutate(cyano = genus %in% c("Microcystis PCC-7914", "Dolichospermum"))) +
+  geom_tiplab()
+)
 ```
+
+```{r}
+savont_merged_abund %>% 
+  pivot_longer(-ASV, names_to = "sample", values_to = "abund" ) %>% 
+    filter(ASV %in% cyano_asvs$ASV) %>% 
+  left_join(savont_merged_tax) %>% 
+  filter(abund > 0) %>% 
+  ggplot(aes(sample,genus,color = abund)) +
+  geom_tile()
+```
+
+
+```{r}
+ordered_asvs <- cyano_ggtree@data %>% 
+  filter(isTip) %>% 
+  arrange(y) %>% 
+  pull(label)
+
+ordered_asvs_df <- cyano_ggtree@data %>% 
+  filter(isTip) %>% 
+  arrange(y) %>% 
+  select(ASV = "label", asv_order = "y")
+
+ordered_genera <- cyano_asvs %>%
+  filter(ASV %in% ordered_asvs) %>%
+  # Match the exact order of the tree tips
+  arrange(match(ASV, ordered_asvs)) %>%
+  pull(ASV) %>%
+  unique() # Remove duplicates while preserving tree order
+
+
+plot_df <- savont_merged_abund %>% 
+  pivot_longer(-ASV, names_to = "sample", values_to = "abund" ) %>% 
+  filter(ASV %in% cyano_asvs$ASV) %>% 
+  left_join(savont_merged_tax) %>% 
+  filter(abund > 0) %>% 
+  mutate(ASV = factor(ASV, levels = ordered_asvs,ordered = TRUE)) %>% 
+  left_join(ordered_asvs_df) %>% 
+  group_by(sample) %>% 
+  mutate(sample_y_mean = mean(asv_order)) %>% 
+  ungroup() %>% 
+  mutate(sample = fct_reorder(sample, sample_y_mean) %>% fct_rev())
+
+(heatmap_plot <- plot_df %>% 
+  ggplot(aes(x = sample, y = reorder(ASV,asv_order), fill = genus)) + 
+  geom_tile() +
+#  scale_fill_viridis_c() 
+  theme_minimal() +
+  scale_x_discrete(guide = guide_axis(angle = -35)) +
+    scale_y_discrete(position = "right")
+)
+
+cyano_ggtree + heatmap_plot + plot_layout(widths = c(1, 9),guides = "collect")
+
+```
+
+
+
+
+
+
 
 
 

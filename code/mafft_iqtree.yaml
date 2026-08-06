@@ -1,0 +1,8 @@
+name: mafft_iqtree
+channels:
+  - conda-forge
+  - bioconda
+  - defaults
+dependencies:
+  - mafft=7.526
+  - iqtree=3.0.1
