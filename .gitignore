@@ -1,0 +1,12 @@
+.Rproj.user/
+.snakemake
+.Rhistory
+.DS_Store
+*.fastq
+*.fastq.gz
+*.fasta
+*.bam
+*.bam.bai
+data/
+logs/
+results/
