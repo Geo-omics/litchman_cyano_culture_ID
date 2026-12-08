@@ -4,7 +4,7 @@ output: html_notebook
 ---
 
 ```{r setup, include=FALSE}
-knitr::opts_knit$set(root.dir = here::here("~/projects/2023_dolicho_litchman/")) # sets working directory to project root dir
+knitr::opts_knit$set(root.dir = here::here()) # sets working directory to project root dir
 library(tidyverse)
 library(dada2)
 library(ggtree)
@@ -36,7 +36,7 @@ doli_fastqs_wide <- doli_fastqs %>%
 doli_fastqs_wide <- read_tsv("data/doli_fastqs_wide.tsv")
   
 ```
-## DADA2 seqeunce processing
+## DADA2 sequence processing
 ### QC
 
 Plot the read quality
@@ -102,7 +102,7 @@ sum(seqtab.nochim)/sum(seqtab)
 Assign taxonomy to ASV sequences
 ```{r}
 taxa <- assignTaxonomy(seqtab.nochim, 
-                       "/geomicro/home/diazn/culture_checks/data/references/silva_nr99_v138.1_train_set.fa.gz", # SILVA referene database
+                       "data/reference/silva_nr99_v138.1_train_set.fa.gz", # SILVA reference database
                        multithread=TRUE) %>% 
   write_rds("data/ASVs/taxa.rds")
 

@@ -4,4 +4,4 @@ channels:
   - conda-forge
   - nodefaults
 dependencies:
-  - savont=0.5.0
+  - savont=0.6.3
