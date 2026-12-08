@@ -2006,6 +2006,33 @@ rule culture_taxonomy_table:
         """
 
 
+rule zenodo_16S_fasta:
+    """One representative 16S sequence per trait-measured isolate.
+
+    For the Zenodo archive. Record ids are isolate_name so they match the SRA BioSample.
+
+    Reference-only isolates are excluded, so this is 78 of the 82.
+    """
+    input:
+        script     = "code/zenodo_16S_fasta.R",
+        clades     = SILVA_DIR + "/culture_clade_membership_full.tsv",
+        alignment  = "data/cyano_consensus/cyano_alignment_with_savont.fasta",
+        miseq      = "data/cyano_consensus/miseq_cyano_asvs.fasta",
+        biosamples = "results/sra/biosample_attributes_upload.tsv"
+    output: "results/zenodo/culture_16S_representative.fasta"
+    params: rscript = RSCRIPT
+    resources: cpus=1, mem_mb=8000, time_min=20
+    shell:
+        """
+        {params.rscript} {input.script} \
+            --clades {input.clades} \
+            --alignment {input.alignment} \
+            --miseq {input.miseq} \
+            --biosamples {input.biosamples} \
+            --out {output}
+        """
+
+
 # ── Collaborator species-group reference tree ───────────────────────────────
 # A tree whose tips ARE the collaborator's species groups, so the publication
 # figure can stack cultures under the group they were assigned. Built from
